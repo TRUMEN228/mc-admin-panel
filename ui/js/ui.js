@@ -39,25 +39,50 @@ function toast(msg, kind = 'ok', ms = 4500) {
 }
 
 // ---------- модальные окна ----------
+const modalStack = [];
+function closeModal(overlay) {
+  const top = modalStack[modalStack.length - 1];
+  if (top?.overlay === overlay) top.done(null);
+}
+document.addEventListener('keydown', (e) => modalStack[modalStack.length - 1]?.key(e), true);
 function modal({ title, body = '', icon, buttons, wide, onOpen }) {
   return new Promise((resolve) => {
     const ov = document.createElement('div');
     ov.className = 'overlay';
-    ov.innerHTML = `<div class="modal ${wide ? 'wide' : ''}" role="dialog"><div class="body"><h3>${icon ? ic(icon) : ''}${esc(title)}</h3>${body}</div>
+    ov.innerHTML = `<div class="modal ${wide ? 'wide' : ''}" role="dialog" aria-modal="true" tabindex="-1"><div class="body"><h3>${icon ? ic(icon) : ''}${esc(title)}</h3>${body}</div>
       <div class="foot">${buttons.map((b, i) => `<button data-i="${i}" class="${b.cls || ''}">${esc(b.label)}</button>`).join('')}</div></div>`;
     const prevFocus = document.activeElement;
-    const done = (v) => { ov.remove(); document.removeEventListener('keydown', key, true); prevFocus?.focus?.(); resolve(v); };
+    const done = (v) => {
+      if (modalStack[modalStack.length - 1]?.overlay !== ov) return;
+      modalStack.pop();
+      ov.remove();
+      const parent = modalStack[modalStack.length - 1]?.overlay;
+      if (parent) parent.inert = false;
+      prevFocus?.focus?.();
+      resolve(v);
+    };
     const pick = (i) => { const b = buttons[i]; const v = b.value !== undefined ? (typeof b.value === 'function' ? b.value(ov) : b.value) : i; if (v === false && b.keepOpen) return; done(v); };
     const key = (e) => {
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(null); }
+      if (e.key === 'Tab') {
+        const controls = $$('button, input, select, textarea, a[href], [tabindex="0"]', ov)
+          .filter((node) => !node.disabled && node.getClientRects().length);
+        const first = controls[0], last = controls[controls.length - 1];
+        if (!first || !controls.includes(document.activeElement) || (e.shiftKey ? document.activeElement === first : document.activeElement === last)) {
+          e.preventDefault();
+          ((e.shiftKey ? last : first) || $('.modal', ov)).focus();
+        }
+      }
       if (e.key === 'Enter' && e.target.tagName !== 'TEXTAREA' && e.target.tagName !== 'BUTTON') { e.preventDefault(); e.stopPropagation(); pick(buttons.findIndex((b) => b.default) >= 0 ? buttons.findIndex((b) => b.default) : buttons.length - 1); }
     };
     ov.addEventListener('mousedown', (e) => { if (e.target === ov) done(null); });
     $$('.foot button', ov).forEach((b) => (b.onclick = () => pick(+b.dataset.i)));
-    document.addEventListener('keydown', key, true);
+    const parent = modalStack[modalStack.length - 1]?.overlay;
+    if (parent) parent.inert = true;
+    modalStack.push({ overlay: ov, done, key });
     document.body.append(ov);
     onOpen?.(ov);
-    ($('input,select,textarea', ov) || $$('.foot button', ov).pop()).focus();
+    ($('input:not([type=hidden]):not(:disabled),select:not(:disabled),textarea:not(:disabled)', ov) || $$('.foot button', ov).pop() || $('.modal', ov)).focus();
   });
 }
 function confirmDialog(text, { title = 'Подтверждение', ok = 'OK', danger = false, icon } = {}) {

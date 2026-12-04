@@ -1,6 +1,7 @@
 //! Общий код MC Admin Panel и MC Mod Collector.
 pub mod http;
 pub mod modmeta;
+pub mod mods_dir;
 pub mod modpack;
 pub mod providers;
 pub mod versions;

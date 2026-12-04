@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
@@ -67,11 +67,26 @@ pub static HOME: Lazy<PathBuf> = Lazy::new(|| {
 pub fn read_json(f: &Path) -> Option<Value> {
     std::fs::read_to_string(f).ok().and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
 }
+pub fn write_atomic(f: &Path, bytes: &[u8]) -> Res<()> {
+    use std::io::Write;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = f.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).ctx("Создание временного файла")?;
+    let result = out.write_all(bytes).and_then(|_| out.sync_all());
+    drop(out);
+    let result = result.and_then(|_| std::fs::rename(&tmp, f));
+    if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+    result.ctx("Запись файла")
+}
+
 pub fn write_json<T: Serialize>(f: &Path, v: &T) -> Res<()> {
     if let Some(p) = f.parent() { std::fs::create_dir_all(p).ctx("")?; }
-    let tmp = f.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(v).ctx("")?).ctx("Запись файла")?;
-    std::fs::rename(&tmp, f).ctx("Запись файла")
+    write_atomic(f, &serde_json::to_vec_pretty(v).ctx("Кодирование JSON")?)?;
+    let context = format!("Проверка JSON {}", f.display());
+    let bytes = std::fs::read(f).ctx(&context)?;
+    serde_json::from_slice::<Value>(&bytes).ctx(&context)?;
+    Ok(())
 }
 
 // ---------- настройки ----------
@@ -156,27 +171,101 @@ pub fn on_event(f: impl Fn(&Value) + Send + Sync + 'static) { LISTENERS.lock().p
 
 // ---------- фоновые задачи с прогрессом ----------
 #[derive(Serialize, Clone)]
-pub struct JobData { pub id: u64, pub title: String, pub progress: u32, pub status: &'static str, pub log: Vec<String>, pub started: u64 }
+pub struct JobItem {
+    pub key: String,
+    pub title: String,
+    pub detail: String,
+    pub status: &'static str,
+    pub progress: u32,
+    pub request: Value,
+    #[serde(rename = "changedFiles", skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<String>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct JobData { pub id: u64, pub title: String, pub progress: u32, pub status: &'static str, pub log: Vec<String>, pub started: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")] pub items: Vec<JobItem>,
+    #[serde(skip_serializing_if = "Value::is_null")] pub target: Value,
+    #[serde(skip_serializing_if = "Value::is_null")] pub result: Value,
+    pub cancellable: bool,
+    #[serde(rename = "cancelRequested")] pub cancel_requested: bool,
+    #[serde(skip)] cancel: Arc<AtomicBool>,
+}
 
 pub static JOBS: Lazy<Mutex<BTreeMap<u64, JobData>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
 static JOB_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
-pub struct Job { pub id: u64, last: Arc<Mutex<Instant>> }
+pub struct Job { pub id: u64, last: Arc<Mutex<Instant>>, cancel: Arc<AtomicBool> }
 
 impl Job {
     pub fn new(title: impl Into<String>) -> Job {
         let id = JOB_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-        let d = JobData { id, title: title.into(), progress: 0, status: "running", log: vec![], started: now_ms() };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let d = JobData { id, title: title.into(), progress: 0, status: "running", log: vec![], started: now_ms(), items: vec![], target: Value::Null,
+            result: Value::Null, cancellable: false, cancel_requested: false, cancel: cancel.clone() };
         {
             let mut j = JOBS.lock();
             j.insert(id, d);
-            while j.len() > 30 { let k = *j.keys().next().unwrap(); j.remove(&k); }
+            while j.len() > 30 {
+                let Some(k) = j.iter().find(|(_, d)| d.status != "running").map(|(k, _)| *k) else { break };
+                j.remove(&k);
+            }
         }
-        let job = Job { id, last: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1))) };
+        let job = Job { id, cancel, last: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1))) };
         job.push();
         job
     }
+    pub fn enable_cancel(&self) {
+        if let Some(d) = JOBS.lock().get_mut(&self.id) { d.cancellable = true; }
+        self.push();
+    }
+
+    pub fn cancel(id: u64) -> Res<()> {
+        let data = {
+            let mut jobs = JOBS.lock();
+            let d = jobs.get_mut(&id).ok_or("Задача не найдена")?;
+            if !d.cancellable || d.status != "running" { bail!("Эту задачу уже нельзя отменить"); }
+            d.cancel.store(true, Ordering::Release);
+            d.cancel_requested = true;
+            d.clone()
+        };
+        emit(json!({ "type": "job", "job": data }));
+        Ok(())
+    }
+
+    pub fn is_cancelled(&self) -> bool { self.cancel.load(Ordering::Acquire) }
+
+    /// Применение набора после этой точки выполняется до конца.
+    pub fn begin_commit(&self) -> bool {
+        {
+            let mut jobs = JOBS.lock();
+            if self.is_cancelled() { return false; }
+            if let Some(d) = jobs.get_mut(&self.id) { d.cancellable = false; }
+        }
+        self.push();
+        true
+    }
+
+    pub fn set_result(&self, result: Value) {
+        if let Some(d) = JOBS.lock().get_mut(&self.id) { d.result = result; }
+    }
+
+    pub fn cancelled(&self, message: &str) {
+        if let Some(d) = JOBS.lock().get_mut(&self.id) {
+            d.status = "cancelled";
+            d.cancellable = false;
+            for item in &mut d.items {
+                if !matches!(item.status, "done" | "error" | "skipped") {
+                    item.status = "skipped";
+                    item.detail = "Задача отменена".into();
+                }
+            }
+            d.log.push(message.into());
+        }
+        self.push();
+    }
+
     fn push(&self) {
         let d = JOBS.lock().get(&self.id).cloned();
         if let Some(d) = d { emit(json!({ "type": "job", "job": d })); }
@@ -191,14 +280,49 @@ impl Job {
         let mut last = self.last.lock();
         if text.is_some() || last.elapsed() > Duration::from_millis(400) { *last = Instant::now(); drop(last); self.push(); }
     }
+    pub fn set_items(&self, target: Value, items: Vec<JobItem>) {
+        if let Some(d) = JOBS.lock().get_mut(&self.id) { d.target = target; d.items = items; }
+        self.push();
+    }
+    pub fn item(&self, index: usize, status: &'static str, detail: &str, progress: u32) {
+        if let Some(item) = JOBS.lock().get_mut(&self.id).and_then(|d| d.items.get_mut(index)) {
+            item.status = status;
+            item.detail = detail.into();
+            item.progress = progress;
+        }
+        self.push_items();
+    }
+    pub fn item_conflicts(&self, index: usize, conflicts: Value) {
+        if let Some(item) = JOBS.lock().get_mut(&self.id).and_then(|d| d.items.get_mut(index)) {
+            item.request["conflicts"] = conflicts;
+        }
+    }
+
+    pub fn item_result(&self, index: usize, status: &'static str, detail: &str, changed_files: Vec<String>, title: &str) {
+        if let Some(data) = JOBS.lock().get_mut(&self.id) {
+            if let Some(item) = data.items.get_mut(index) {
+                item.status = status;
+                item.progress = if status == "done" { 100 } else { 0 };
+                item.detail = detail.into();
+                item.changed_files = changed_files;
+            }
+            data.log.push(format!("{title}: {detail}"));
+            if data.log.len() > 200 { data.log.remove(0); }
+        }
+        self.push_items();
+    }
+    fn push_items(&self) {
+        let mut last = self.last.lock();
+        if last.elapsed() >= Duration::from_millis(200) { *last = Instant::now(); drop(last); self.push(); }
+    }
     pub fn log(&self, text: &str) { self.step(Some(text), None) }
     pub fn progress(&self, p: f64) { self.step(None, Some(p)) }
     pub fn done(&self, text: &str) {
-        if let Some(d) = JOBS.lock().get_mut(&self.id) { d.status = "done"; d.progress = 100; d.log.push(text.into()); }
+        if let Some(d) = JOBS.lock().get_mut(&self.id) { d.status = "done"; d.cancellable = false; d.progress = 100; d.log.push(text.into()); }
         self.push();
     }
     pub fn fail(&self, e: &str) {
-        if let Some(d) = JOBS.lock().get_mut(&self.id) { d.status = "error"; d.log.push(format!("Ошибка: {e}")); }
+        if let Some(d) = JOBS.lock().get_mut(&self.id) { d.status = "error"; d.cancellable = false; d.log.push(format!("Ошибка: {e}")); }
         self.push();
     }
     pub fn finish(&self, r: &Res<()>, ok: &str) { match r { Ok(_) => self.done(ok), Err(e) => self.fail(e) } }

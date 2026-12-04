@@ -78,7 +78,21 @@ function setPage(html, fill = false) {
 }
 
 // ---------- роутер ----------
+let renderedHash = '';
+function unsavedChanges() { return F.dirty || !!$('#psave:not(:disabled)'); }
+window.addEventListener('beforeunload', (e) => {
+  if (unsavedChanges()) { e.preventDefault(); e.returnValue = ''; }
+});
 async function route() {
+  if (unsavedChanges()) {
+    if (renderedHash === location.hash) return;
+    if (!window.confirm('Изменения не сохранены. Перейти без сохранения?')) {
+      history.replaceState(null, '', renderedHash || location.pathname + location.search);
+      return;
+    }
+    F.dirty = false;
+  }
+  renderedHash = location.hash;
   const [page = 'dash', id, tab] = (location.hash.slice(1) || 'dash').split('/');
   const prev = cur;
   cur = { page, id, tab };
@@ -159,23 +173,144 @@ function handleEvent(m) {
       feedPush(m.kind === 'tps' ? 'warn' : 'err', m.kind === 'disk' ? 'save' : m.kind === 'mem' ? 'memory' : 'zap', `${m.title}: ${m.text}`);
       toast(`${m.title}\n${m.text}`, 'error', 8000);
       return;
+    case 'storageError': return toast(m.text, 'error', 8000);
     case 'quitting': toast('Остановка серверов перед выходом…', 'info', 60000); return;
   }
 }
 
 // ---------- задачи ----------
-const jobEls = {};
+const jobEls = new Map();
+const dismissedJobs = new Set();
+const itemStatus = { wait: 'Ожидание', copy: 'Копирование', deps: 'Зависимости', download: 'Скачивание', verify: 'Проверка', done: 'Готово', error: 'Ошибка', skipped: 'Пропущено' };
 function showJob(j) {
-  let el = jobEls[j.id];
-  if (!el) { el = jobEls[j.id] = document.createElement('div'); $('#jobs').append(el); }
-  el.className = 'job ' + j.status;
-  const icon = j.status === 'running' ? ic('loader', 'spin') : j.status === 'done' ? ic('checkCircle') : ic('alert');
-  el.innerHTML = `<div class="top">${icon}<b title="${esc(j.title)}">${esc(j.title)}</b>${j.status === 'running' ? `<span class="small dim">${j.progress}%</span>` : `<button class="ghost icon sm" title="Скрыть">${ic('x')}</button>`}</div>
-    <div class="bar"><i style="width:${j.progress}%"></i></div><div class="l" title="${esc(j.log.slice(-1)[0] || '')}">${esc(j.log.slice(-1)[0] || 'Подготовка…')}</div>`;
-  const rm = () => { el.remove(); delete jobEls[j.id]; };
-  const b = $('button', el); if (b) b.onclick = rm;
-  if (j.status === 'done') { setTimeout(rm, 6000); loadServers().then(() => { renderNav(); if (cur.page === 'dash') route(); else if (cur.page === 'server') { const s = srvById(cur.id); if (s) live(s); } }); }
-  if (j.status === 'error') toast(`${j.title}\n${j.log.slice(-1)[0] || ''}`, 'error');
+  if (dismissedJobs.has(j.id)) return;
+  let card = jobEls.get(j.id);
+  if (!card) {
+    const el = document.createElement('div');
+    el.innerHTML = `<div class="top"><span class="job-icon"></span><b></b><span class="job-pct small dim" aria-hidden="true"></span>
+      <button class="ghost sm job-cancel" hidden>Отменить</button><button class="ghost icon sm job-close" title="Скрыть" hidden>${ic('x')}</button></div>
+      <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i style="width:0%"></i></div>
+      <span class="job-live" aria-live="polite"></span><div class="l"></div><div class="job-summary small" hidden></div><div class="job-items scroll" hidden></div>`;
+    card = { el, title: $('b', el), icon: $('.job-icon', el), pct: $('.job-pct', el), bar: $('.bar', el),
+      fill: $('.bar i', el), log: $('.l', el), close: $('.job-close', el), cancel: $('.job-cancel', el), live: $('.job-live', el),
+      summary: $('.job-summary', el), items: $('.job-items', el), rows: new Map(), progress: 0, announced: 0 };
+    jobEls.set(j.id, card);
+    card.dismiss = () => {
+      el.remove();
+      jobEls.delete(j.id);
+      dismissedJobs.add(j.id);
+      if (dismissedJobs.size > 200) dismissedJobs.delete(dismissedJobs.values().next().value);
+    };
+    card.close.onclick = card.dismiss;
+    card.cancel.onclick = async () => {
+      card.cancel.disabled = true;
+      try { await api('jobs.cancel', { id: j.id }); }
+      catch { card.cancel.disabled = false; }
+    };
+    $('#jobs').append(el);
+  }
+  if (card.status && card.status !== 'running' && j.status === 'running') return;
+  const changed = card.status !== j.status;
+  card.cancel.hidden = j.status !== 'running' || !j.cancellable;
+  card.cancel.disabled = !!j.cancelRequested;
+  const cancelLabel = j.cancelRequested ? 'Отмена…' : 'Отменить';
+  if (card.cancel.textContent !== cancelLabel) card.cancel.textContent = cancelLabel;
+  const progress = j.status === 'done' ? 100 : Math.min(99, Math.max(card.progress, +j.progress || 0));
+  if (card.title.textContent !== j.title) {
+    card.title.textContent = card.title.title = j.title;
+    card.bar.setAttribute('aria-label', j.title);
+  }
+  if (progress !== card.progress || !card.pct.textContent) {
+    card.pct.textContent = card.fill.style.width = progress + '%';
+    card.bar.setAttribute('aria-valuenow', progress);
+    card.progress = progress;
+  }
+  if (Date.now() - card.announced >= 1000 && card.live.textContent !== card.pct.textContent) {
+    card.live.textContent = card.pct.textContent;
+    card.announced = Date.now();
+  }
+  const last = j.log[j.log.length - 1] || 'Подготовка…';
+  if (card.log.textContent !== last) card.log.textContent = card.log.title = last;
+  if (changed) {
+    card.status = j.status;
+    card.el.className = 'job ' + j.status;
+    card.icon.innerHTML = j.status === 'running' ? ic('loader', 'spin') : j.status === 'done' ? ic('checkCircle') : j.status === 'cancelled' ? ic('stop') : ic('alert');
+    card.close.hidden = j.status === 'running';
+  }
+  if (j.target?.kind === 'applySet' && changed && j.status !== 'running') {
+    const notes = [...(j.result?.warnings || [])];
+    if (notes.length) {
+      card.summary.hidden = false;
+      card.summary.textContent = notes.join(' · ');
+    }
+    toast(last + (notes.length ? '\\n' + notes.join('\\n') : ''), j.status === 'error' ? 'error' : j.status === 'cancelled' ? 'info' : 'ok');
+  }
+  if (j.items?.length) {
+    card.summary.hidden = card.items.hidden = false;
+    const complete = j.items.filter((item) => item.status === 'done').length;
+    const errors = j.items.filter((item) => item.status === 'error').length;
+    const summary = `Готово ${complete} из ${j.items.length} · ошибок ${errors}`;
+    if (j.target?.kind !== 'applySet' || !j.result?.warnings?.length) {
+      if (card.summary.textContent !== summary) card.summary.textContent = summary;
+    }
+    for (const item of j.items) updateJobRow(card, item, j.target);
+    if (changed && j.status !== 'running' && j.target?.kind !== 'applySet') {
+      toast(j.status === 'cancelled' ? last : summary, errors ? 'error' : j.status === 'cancelled' ? 'info' : 'ok');
+      const { kind, id } = j.target;
+      const files = j.items.filter((item) => item.status === 'done').flatMap((item) =>
+        [item.request.file, item.request.newFile, ...(item.changedFiles || [])]);
+      refreshMods(kind, id, files).catch(() => {});
+      if (complete && j.status !== 'cancelled') showMissingDeps(kind, id);
+      if (!errors && j.status === 'done' && !j.items.some((item) => item.request.conflicts?.length)) setTimeout(card.dismiss, 6000);
+    }
+    return;
+  }
+  if (j.target?.kind === 'applySet') return;
+  if (changed && j.status === 'done') {
+    setTimeout(card.dismiss, 6000);
+    loadServers().then(() => { renderNav(); if (cur.page === 'dash') route(); else if (cur.page === 'server') { const s = srvById(cur.id); if (s) live(s); } });
+  }
+  if (changed && j.status === 'error') toast(j.title + '\n' + last, 'error');
+}
+function updateJobRow(card, item, target) {
+  let row = card.rows.get(item.key);
+  if (!row) {
+    const el = document.createElement('div');
+    el.dataset.key = item.key;
+    el.innerHTML = '<span class="job-item-icon"></span><span class="job-item-title ellipsis"></span><button class="ghost sm job-item-detail ellipsis"></button>';
+    row = { el, icon: $('.job-item-icon', el), title: $('.job-item-title', el), detail: $('button', el) };
+    row.title.textContent = row.title.title = item.title;
+    card.rows.set(item.key, row);
+    card.items.append(el);
+  }
+  if (row.status !== item.status) {
+    row.el.className = 'job-item ' + item.status;
+    row.status = item.status;
+    row.icon.innerHTML = item.status === 'error' ? ic('alert') : item.status === 'done' ? ic('check') :
+      item.status === 'wait' || item.status === 'skipped' ? ic('clock') : ic('loader', 'spin');
+    row.detail.disabled = item.status !== 'error';
+  }
+  const detail = [itemStatus[item.status], item.detail, item.status === 'download' && item.progress ? item.progress + '%' : ''].filter(Boolean).join(' · ');
+  if (row.detail.textContent !== detail) row.detail.textContent = row.detail.title = detail;
+  if (item.status === 'error') row.detail.onclick = async () => {
+    if (target?.kind === 'applySet') return alertDialog(item.detail, item.title, 'alert');
+    const conflicts = item.request.conflicts || [];
+    const detail = '<p class="selectable">' + esc(item.detail) + '</p>';
+    const selected = await modal({ title: item.title, body: detail + conflictFields(conflicts),
+      buttons: [{ label: 'Закрыть', value: null }, { label: 'Повторить только этот мод', cls: 'primary',
+        value: (ov) => readConflictActions(ov, conflicts) }] });
+    if (selected && await confirmConflictRemoval(selected)) {
+      api('updates.apply', { ...target, list: [{ ...item.request, conflictActions: selected }] }).catch(() => {});
+    }
+  };
+}
+async function showMissingDeps(kind, id) {
+  const issues = await api('mods.checkDeps', { kind, id }).catch(() => null);
+  if (!issues?.length) return;
+  const install = await modal({ title: 'Не хватает зависимостей', icon: 'alert',
+    body: '<ul>' + issues.map((x) => '<li>' + esc(x.mod + ' · ' + (x.requires || x.versionId) + ' · ' + x.reason) + '</li>').join('') + '</ul>',
+    buttons: [{ label: 'Закрыть', value: false }, { label: 'Установить недостающие', cls: 'primary', value: true }] });
+  if (install) api('mods.repairDeps', { kind, id }).catch(() => {});
 }
 
 // ---------- управление ----------
@@ -405,7 +540,7 @@ async function pServer(id, tab = 'console') {
       <div class="grid g5" id="srv-metrics" style="margin-bottom:16px">${srvMetrics(s)}</div>
       <div class="tabs" id="srv-tabs"></div><div id="tab" style="display:flex;flex-direction:column;flex:1;min-height:0"></div></div>`, true);
   $('#page').className = 'page fill';
-  $('#srv-tabs').innerHTML = Object.entries(TABS).map(([k, v]) => `<a class="tab ${k === tab ? 'on' : ''}" href="#server/${id}/${k}">${ic(v[1])}${v[0]}</a>`).join('') +
+  $('#srv-tabs').innerHTML = Object.entries(TABS).map(([k, v]) => `<a class="tab ${k === tab ? 'on' : ''}" href="#server/${id}/${k}">${ic(v[1])}${v[0]}<span class="badge yellow tab-dirty" hidden>не сохранено</span></a>`).join('') +
     `<span class="grow"></span><button class="ghost sm" style="align-self:center" onclick="showConnect('${id}')">${ic('wifi')}Подключение</button><button class="ghost sm" style="align-self:center" onclick="native.openPath(${attr(s.dir)})">${ic('folder')}Папка</button>`;
   $('#tab').innerHTML = '';
   await { console: tConsole, mods: tMods, backups: tBackups, props: tProps, players: tPlayers, files: tFiles, tools: tTools, config: tConfig }[tab](s);
@@ -525,7 +660,7 @@ async function tMods(s) {
       <div class="card-head"><h3>${what} <span class="count">${list.length}</span></h3>
         <button class="sm" title="Поставить сборку .mrpack (например, из MC Mod Collector)" onclick="installPackToServer('${s.id}')">${ic('layers')}Сборка</button>
         <button class="sm" id="upd-btn" onclick="checkUpdates('mods','${s.id}')">${ic('refresh')}Обновления</button><button class="sm" onclick="pickJars('mods')">${ic('upload')}Добавить .jar</button><button class="sm ghost icon" title="Открыть папку" onclick="native.openPath(${attr(dir)})">${ic('folder')}</button></div>
-      ${list.length > 6 ? `<div class="input-icon" style="margin-bottom:8px">${ic('search')}<input placeholder="Фильтр…" oninput="$$('#modlist .list-item').forEach(r=>r.hidden=!r.dataset.f.includes(this.value.toLowerCase()))"></div>` : ''}
+      ${list.length > 6 ? `<div class="input-icon" style="margin-bottom:8px">${ic('search')}<input id="mod-filter" placeholder="Фильтр…" oninput="$$('#modlist .list-item').forEach(r=>r.hidden=!r.dataset.f.includes(this.value.toLowerCase()))"></div>` : ''}
       <div class="scroll" id="modlist">${modList(list, 'mods', s.id)}</div>
       <p class="small dim" style="margin:10px 0 0">Перетащите .jar-файлы в окно. Изменения вступают в силу после перезапуска сервера.</p></div>
     <div class="card fx-card">${searchBox('mods', s.id, s.mcVersion, s.loader, plugin ? 'plugin' : 'mod')}</div></div>`;
@@ -539,12 +674,31 @@ function modList(list, kind, id) {
     ${sw('', m.enabled, `onchange='modToggle(${attr(kind)},${attr(id)},${attr(m.file)})' title="Включить/выключить"`)}
     <button class="ghost icon sm" title="Удалить" onclick='modDelete(${attr(kind)},${attr(id)},${attr(m.file)})'>${ic('trash')}</button></div>`).join('');
 }
-async function modToggle(kind, id, file) { await api(kind === 'mods' ? 'mods.toggle' : 'sets.toggle', { id, file }).catch(() => {}); refreshMods(); }
+async function modToggle(kind, id, file) { await api(kind === 'mods' ? 'mods.toggle' : 'sets.toggle', { id, file }).catch(() => {}); await refreshMods(kind, id, [file]); }
 async function modDelete(kind, id, file) {
   if (!(await confirmDialog(`Удалить ${file}?`, { title: 'Удаление', ok: 'Удалить', danger: true }))) return;
-  await api(kind === 'mods' ? 'mods.delete' : 'sets.deleteMod', { id, file }); refreshMods();
+  await api(kind === 'mods' ? 'mods.delete' : 'sets.deleteMod', { id, file }); await refreshMods(kind, id, [file]);
 }
-const refreshMods = () => (cur.page === 'server' ? tMods(srvById(cur.id)) : route());
+async function refreshMods(kind = cur.page === 'server' ? 'mods' : 'sets', id = kind === 'mods' ? cur.id : cur.setId, changed = []) {
+  const cache = META[kind + ':' + id];
+  if (cache) for (const file of changed) delete cache[file];
+  const visible = () => kind === 'mods' ? cur.page === 'server' && cur.tab === 'mods' && cur.id === id :
+    cur.page === 'sets' && cur.setId === id;
+  const el = $('#modlist');
+  if (!el || !visible()) return;
+  const data = await call(kind === 'mods' ? 'mods.list' : 'sets.list', { id });
+  if (!el.isConnected || !visible()) return;
+  const list = kind === 'mods' ? data.list : data.find((x) => x.id === id)?.mods;
+  if (!list) return;
+  const scroll = el.scrollTop;
+  el.innerHTML = modList(list, kind, id);
+  const filter = $('#mod-filter')?.value.toLowerCase();
+  if (filter) $$('.list-item', el).forEach((row) => row.hidden = !row.dataset.f.includes(filter));
+  el.scrollTop = scroll;
+  const count = $('.card-head .count', el.closest('.card'));
+  if (count) count.textContent = list.length;
+  applyMeta(kind, id);
+}
 async function pickJars(kind) {
   const files = await native.pickJars(); if (!files?.length) return;
   await addJars(kind, kind === 'mods' ? cur.id : cur.setId, files).catch(() => {}); refreshMods();
@@ -572,7 +726,9 @@ async function loadProviders() {
     $$('button', el).forEach((x) => x.classList.toggle('on', x === b)); doSearch();
   }));
 }
-const debSearch = debounce(() => doSearch(), 350);
+let searchRequest = 0;
+const searchLater = debounce(() => doSearch(), 350);
+function debSearch() { searchRequest++; $('#more-btn')?.remove(); searchLater(); }
 async function saveCfKey() {
   const k = $('#cf-key').value.trim(); if (!k) return;
   S.settings = await api('settings.save', { curseforgeKey: k });
@@ -586,7 +742,14 @@ async function saveCfKey() {
   toast('Ключ CurseForge сохранён'); doSearch();
 }
 async function doSearch(more = false) {
-  const c = searchCtx, res = $('#res'); if (!res) return;
+  const c = searchCtx, res = $('#res'), input = $('#q'); if (!res || !input || !c) return;
+  if (more) {
+    const button = $('#more-btn button', res);
+    if (!button || button.disabled) return;
+    button.disabled = true;
+  }
+  const request = ++searchRequest, q = input.value;
+  const current = () => request === searchRequest && searchCtx === c && res.isConnected && input.value === q;
   if (!more) { c.offset = 0; res.innerHTML = `<div class="empty">${ic('loader', 'spin')}</div>`; }
   const prov = c.provider;
   if (prov === 'curseforge' && !S.settings.curseforgeKey) {
@@ -596,8 +759,8 @@ async function doSearch(more = false) {
     return;
   }
   try {
-    const r = await call('catalog.search', { provider: prov, q: $('#q').value, mc: c.mc, loader: c.loader, type: c.type, offset: c.offset });
-    if (prov !== c.provider) return;
+    const r = await call('catalog.search', { provider: prov, q, mc: c.mc, loader: c.loader, type: c.type, offset: c.offset });
+    if (!current()) return;
     const html = r.hits.map((m) => `<div class="list-item">${m.icon ? `<img src="${esc(m.icon)}" loading="lazy" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'ph'}))">` : `<div class="ph">${ic('package')}</div>`}
       <div class="grow"><div class="row nowrap"><a class="t ellipsis" href="#" title="Подробнее, скриншоты" onclick='showProject(${attr(c.provider)},${attr(String(m.id))}, ${!m.external});return false' style="color:inherit">${esc(m.title)}</a>
         ${m.client === 'unsupported' ? '<span class="badge blue">сервер</span>' : m.server === 'unsupported' ? '<span class="badge yellow">клиент</span>' : ''}${m.note ? `<span class="badge">${esc(m.note)}</span>` : ''}</div>
@@ -607,7 +770,11 @@ async function doSearch(more = false) {
     if (more) res.insertAdjacentHTML('beforeend', html); else res.innerHTML = html || `<div class="empty">${ic('search')}<p>Ничего не найдено</p></div>`;
     c.offset += r.hits.length;
     if (c.offset < r.total && r.hits.length) res.insertAdjacentHTML('beforeend', `<div id="more-btn" style="text-align:center;padding:10px"><button class="sm" onclick="doSearch(true)">Показать ещё</button></div>`);
-  } catch (e) { if (prov === c.provider) res.innerHTML = `<div class="empty">${ic('alert')}<p>${esc(e.message)}</p></div>`; }
+  } catch (e) { if (current() && more) {
+    const button = $('#more-btn button', res);
+    if (button) button.disabled = false;
+    toast(e.message, 'error');
+  } else if (current()) res.innerHTML = `<div class="empty">${ic('alert')}<p>${esc(e.message)}</p></div>`; }
 }
 async function installMod(b, pid) {
   b.disabled = true; b.innerHTML = ic('loader', 'spin');
@@ -631,8 +798,9 @@ async function applyMeta(kind, id) {
   if (!META[key] || files.some((f) => !(f in META[key]))) {
     try { META[key] = await call('mods.meta', { kind, id }); } catch { return; }
   }
+  if (!list.isConnected) return;
   const m = META[key];
-  $$('.list-item[data-file]', $('#modlist') || document.createElement('div')).forEach((r) => {
+  $$('.list-item[data-file]', list).forEach((r) => {
     const x = m[r.dataset.file]; if (!x) return;
     if (x.icon) { const ph = $('.ph', r); if (ph) { const img = document.createElement('img'); img.src = x.icon; img.alt = ''; img.loading = 'lazy'; img.onerror = () => img.replaceWith(ph); ph.replaceWith(img); } }
     if (x.name) { const t = $('.t', r); t.textContent = x.name; t.title = r.dataset.file; }
@@ -678,25 +846,45 @@ function lightbox(src) {
 }
 
 // --- обновления модов ---
+function conflictFields(list) {
+  return list.map((c, i) => `<label class="field"><span>Конфликт: ${esc(c.file)} ↔ ${esc(c.replaces)}</span>
+    <select data-conflict="${i}"><option value="disable">Отключить (.jar.disabled)</option>
+      <option value="remove">Убрать из папки и сохранить копию</option><option value="">Не менять файл</option></select></label>`).join('');
+}
+function readConflictActions(root, conflicts) {
+  return $$('[data-conflict]', root).map((field) => {
+    const { file, sha1 } = conflicts[+field.dataset.conflict];
+    return { file, sha1, action: field.value };
+  });
+}
+function confirmConflictRemoval(actions) {
+  const remove = [...new Set(actions.filter((a) => a.action === 'remove').map((a) => a.file))];
+  return !remove.length || confirmDialog('Убрать из папки модов? Копии останутся в папке резервного копирования.\\n' + remove.join('\\n'),
+    { title: 'Убрать локальные файлы?', ok: 'Убрать', danger: true });
+}
+
 async function checkUpdates(kind, id) {
   const b = $('#upd-btn'); if (b) { b.disabled = true; b.innerHTML = ic('loader', 'spin') + 'Проверка…'; }
   let r;
   try { r = await api('updates.check', { kind, id }); } catch { return; } finally { if (b) { b.disabled = false; b.innerHTML = ic('refresh') + 'Обновления'; } }
-  if (!r.updates.length) return toast(`Всё актуально\nПроверено файлов: ${r.checked}${r.unknown.length ? `, не найдено в каталогах: ${r.unknown.length}` : ''}`, 'ok', 5000);
+  const manual = r.unknown.length ? `<div class="card"><div class="row"><b>Обновляются вручную: ${r.unknown.length} файлов</b>
+    <button class="sm" onclick="native.openPath(${attr(r.dir)})">Открыть папку</button></div><p class="small dim">${r.unknown.map(esc).join(', ')}</p></div>` : '';
+  if (!r.updates.length) {
+    if (manual) await modal({ title: 'Обновления из каталогов не найдены', body: manual, buttons: [{ label: 'Закрыть' }] });
+    else toast(`Всё актуально. Проверено файлов: ${r.checked}`, 'ok', 5000);
+    return;
+  }
   const body = `<p>Найдены новые версии для ${kind === 'mods' && srvById(id) ? `«${esc(srvById(id).name)}»` : 'набора'} (${esc(searchCtx?.mc || '')}):</p>
-    <div class="scroll" style="max-height:50vh;margin:0 -8px">${r.updates.map((u, i) => `<label class="list-item" style="cursor:pointer"><input type="checkbox" data-u="${i}" checked style="width:16px;height:16px;accent-color:var(--accent)">
+    <div class="scroll" style="max-height:50vh;margin:0 -8px">${r.updates.map((u, i) => `<div data-update="${i}"><label class="list-item" style="cursor:pointer"><input type="checkbox" data-u="${i}" checked style="width:16px;height:16px;accent-color:var(--accent)">
       ${u.icon ? `<img src="${esc(u.icon)}" alt="" style="width:32px;height:32px">` : `<div class="ph" style="width:32px;height:32px">${ic('package')}</div>`}
-      <div class="grow"><div class="t ellipsis">${esc(u.title || u.file)}</div><div class="d">${esc(u.current || '')} → <b style="color:var(--accent-fg)">${esc(u.latest || '')}</b> · ${esc(u.provider)}</div></div></label>`).join('')}</div>
-    ${r.unknown.length ? `<p class="small dim" style="margin-top:10px">Не найдены в каталогах (проверьте вручную): ${r.unknown.map(esc).join(', ')}</p>` : ''}`;
+      <div class="grow"><div class="t ellipsis">${esc(u.title || u.file)}</div><div class="d">${esc(u.current || '')} → <b style="color:var(--accent-fg)">${esc(u.latest || '')}</b> · ${esc(u.provider)}${u.prerelease ? ' · предварительный релиз' : ''}</div></div></label>${conflictFields(u.conflicts || [])}</div>`).join('')}</div>${manual}`;
   const sel = await modal({ title: `Доступно обновлений: ${r.updates.length}`, icon: 'refresh', wide: true, body,
-    buttons: [{ label: 'Отмена', value: null }, { label: 'Обновить выбранные', cls: 'primary', default: true, value: (ov) => $$('[data-u]', ov).filter((x) => x.checked).map((x) => r.updates[+x.dataset.u]) }] });
-  if (!sel?.length) return;
-  toast(`Обновление: ${sel.length}…`, 'info', 2500);
-  const res = await api('updates.apply', { kind, id, list: sel }).catch(() => null);
-  if (!res) return;
-  if (res.failed.length) toast('Не удалось обновить:\n' + res.failed.join('\n'), 'error');
-  if (res.updated.length) toast(`Обновлено: ${res.updated.length}${kind === 'mods' ? '\nПерезапустите сервер, чтобы применить' : ''}`);
-  refreshMods();
+    buttons: [{ label: 'Отмена', value: null }, { label: 'Обновить выбранные', cls: 'primary', default: true, value: (ov) => $$('[data-u]', ov).filter((x) => x.checked).map((x) => {
+      const update = r.updates[+x.dataset.u];
+      return { ...update, conflictActions: readConflictActions(x.closest('[data-update]'), update.conflicts || []) };
+    }) }] });
+  if (!sel?.length || !await confirmConflictRemoval(sel.flatMap((u) => u.conflictActions))) return;
+  await api('updates.apply', { kind, id, list: sel }).catch(() => {});
 }
 
 // --- бэкапы ---
@@ -749,9 +937,9 @@ async function tProps(s) {
   keys.forEach((k) => (groups[PROPS[k]?.[1] || 'other'] ||= []).push(k));
   const ctl = (k, v) => {
     const d = PROPS[k];
-    if (v === 'true' || v === 'false') return sw('', v === 'true', `data-k="${k}" data-orig="${v}"`);
-    if (d?.[2]) { const opts = d[2].includes(v) ? d[2] : [v, ...d[2]]; return `<select data-k="${k}" data-orig="${esc(v)}">${opts.map((o) => `<option value="${esc(o)}" ${o === v ? 'selected' : ''}>${esc(d[3]?.[d[2].indexOf(o)] || o)}</option>`).join('')}</select>`; }
-    return `<input data-k="${k}" data-orig="${esc(v)}" value="${esc(v)}">`;
+    if (v === 'true' || v === 'false') return sw('', v === 'true', `data-k="${esc(k)}" data-orig="${v}"`);
+    if (d?.[2]) { const opts = d[2].includes(v) ? d[2] : [v, ...d[2]]; return `<select data-k="${esc(k)}" data-orig="${esc(v)}">${opts.map((o) => `<option value="${esc(o)}" ${o === v ? 'selected' : ''}>${esc(d[3]?.[d[2].indexOf(o)] || o)}</option>`).join('')}</select>`; }
+    return `<input data-k="${esc(k)}" data-orig="${esc(v)}" value="${esc(v)}">`;
   };
   $('#tab').innerHTML = `<div class="row" style="margin-bottom:14px"><div class="input-icon" style="width:300px">${ic('search')}<input placeholder="Поиск параметра…" oninput="filterProps(this.value)"></div>
       <span class="grow"></span><span class="small dim" id="pchg"></span><button class="primary" id="psave" disabled onclick="saveProps('${s.id}')">${ic('save')}Сохранить</button></div>
@@ -763,9 +951,10 @@ async function tProps(s) {
 }
 function propVal(e) { return e.type === 'checkbox' ? String(e.checked) : e.value; }
 function propsChanged() {
-  const ch = $$('[data-k]').filter((e) => propVal(e) !== e.dataset.orig);
+  const ch = $$('.prop-row [data-k]').filter((e) => propVal(e) !== e.dataset.orig);
   $$('.prop-row').forEach((r) => r.classList.toggle('changed', ch.some((e) => r.contains(e))));
   const b = $('#psave'); if (b) b.disabled = !ch.length;
+  const badge = $('#srv-tabs .tab.on .tab-dirty'); if (badge && b) badge.hidden = !ch.length;
   const c = $('#pchg'); if (c) c.textContent = ch.length ? `Изменено: ${ch.length}` : '';
 }
 function filterProps(q) {
@@ -774,10 +963,12 @@ function filterProps(q) {
   $$('.pgroup').forEach((g) => (g.hidden = !$$('.prop-row', g).some((r) => !r.hidden)));
 }
 async function saveProps(id) {
-  const o = {};
-  $$('[data-k]').filter((e) => propVal(e) !== e.dataset.orig).forEach((e) => (o[e.dataset.k] = propVal(e)));
-  await api('servers.saveProps', { id, props: o });
-  $$('[data-k]').forEach((e) => (e.dataset.orig = propVal(e))); propsChanged();
+  const o = Object.create(null);
+  $$('.prop-row [data-k]').filter((e) => propVal(e) !== e.dataset.orig).forEach((e) => (o[e.dataset.k] = propVal(e)));
+  const fields = $$('.prop-row [data-k]');
+  try { await api('servers.saveProps', { id, props: o }); } catch { return; }
+  fields.filter((e) => e.isConnected && e.dataset.k in o).forEach((e) => { e.dataset.orig = o[e.dataset.k]; });
+  if (fields[0]?.isConnected) propsChanged();
   toast(srvById(id).status !== 'stopped' ? 'Сохранено\nПерезапустите сервер, чтобы применить изменения' : 'Сохранено');
 }
 
@@ -860,7 +1051,7 @@ async function openEditor(s, path) {
     <p class="small dim" style="margin:0">Перед сохранением панель делает копию файла с расширением .bak. Большинство конфигов применяются после перезапуска сервера.</p></div>`;
   const ed = $('#ed');
   ed.value = r.text;
-  ed.oninput = () => { F.dirty = true; $('#ed-dirty').hidden = false; };
+  ed.oninput = () => { F.dirty = true; $('#ed-dirty').hidden = false; $('#srv-tabs .tab.on .tab-dirty').hidden = false; };
   ed.onkeydown = (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveFile(); }
     if (e.key === 'Tab') { e.preventDefault(); const p = ed.selectionStart; ed.setRangeText('    ', p, ed.selectionEnd, 'end'); ed.oninput(); }
@@ -868,14 +1059,28 @@ async function openEditor(s, path) {
   ed.focus();
 }
 async function saveFile() {
-  await api('files.write', { id: cur.id, path: F.file, text: $('#ed').value });
-  F.dirty = false; $('#ed-dirty').hidden = true; toast('Файл сохранён');
+  const ed = $('#ed'), button = $('#ed-save');
+  if (!ed || button.disabled) return;
+  const text = ed.value;
+  button.disabled = true;
+  try {
+    await api('files.write', { id: cur.id, path: F.file, text });
+    if (ed.isConnected && ed.value === text) {
+      F.dirty = false;
+      $('#ed-dirty').hidden = $('#srv-tabs .tab.on .tab-dirty').hidden = true;
+    }
+    toast('Файл сохранён');
+  } catch {} finally { button.disabled = false; }
 }
 async function closeEditor(dir) {
   if (F.dirty && !(await confirmDialog('Изменения не сохранены. Закрыть без сохранения?', { title: 'Закрыть файл?', ok: 'Закрыть', danger: true }))) return;
-  F.file = null; F.dirty = false; tFiles(srvById(cur.id), dir);
+  F.file = null; F.dirty = false; $('#srv-tabs .tab.on .tab-dirty').hidden = true; tFiles(srvById(cur.id), dir);
 }
-const openFile = (id, path) => { F.sid = id; F.file = path; F.path = path.slice(0, path.lastIndexOf('/')); go(`server/${id}/files`); };
+const openFile = (id, path) => {
+  if (unsavedChanges() && !window.confirm('Изменения не сохранены. Открыть другой файл?')) return;
+  F.dirty = false;
+  if ($('#psave')) $('#psave').disabled = true;
+  F.sid = id; F.file = path; F.path = path.slice(0, path.lastIndexOf('/')); go(`server/${id}/files`); };
 
 // --- подключение ---
 async function showConnect(id) {
@@ -928,7 +1133,7 @@ async function showDiagnose(id) {
   const d = await api('servers.diagnose', { id }).catch(() => null); if (!d) return;
   const body = `${(d.hints || []).length ? d.hints.map((h) => `<div class="set-item" style="padding:12px 14px;align-items:flex-start">${ic('alert')}<div class="txt"><b>${esc(h.title)}</b><span style="white-space:pre-wrap">${esc(h.text)}</span></div></div>`).join('')
     : `<p>По последним строкам журнала проблем не найдено.</p>`}
-    <div class="set-group-title" style="margin-top:16px">Отчёты о сбоях</div>${(d.reports || []).length ? d.reports.map((r) => `<div class="list-item" style="cursor:pointer" onclick='document.querySelector(".overlay")?.remove();openFile("${id}",${attr(r.file)})'>${ic('paper')}<div class="grow t mono small">${esc(r.file.replace('crash-reports/', ''))}</div><span class="small dim">${fmtAgo(r.time)}</span></div>`).join('') : '<p class="small dim">Нет</p>'}`;
+    <div class="set-group-title" style="margin-top:16px">Отчёты о сбоях</div>${(d.reports || []).length ? d.reports.map((r) => `<div class="list-item" style="cursor:pointer" onclick='closeModal(this.closest(".overlay"));openFile("${id}",${attr(r.file)})'>${ic('paper')}<div class="grow t mono small">${esc(r.file.replace('crash-reports/', ''))}</div><span class="small dim">${fmtAgo(r.time)}</span></div>`).join('') : '<p class="small dim">Нет</p>'}`;
   modal({ title: 'Диагностика', icon: 'activity', wide: true, body, buttons: [{ label: 'Закрыть', value: null }] });
 }
 
@@ -960,13 +1165,13 @@ const JVM_PRESETS = [['', 'Без набора', 'Только память и �
 // --- параметры ---
 function tConfig(s) {
   const total = S.info.memTotal ? Math.floor(S.info.memTotal / 1048576) : 16384;
-  const maxRam = Math.max(s.ram, Math.min(65536, Math.floor((total - 1024) / 512) * 512));
+  const maxRam = Math.min(65536, Math.max(512, s.ram, Math.floor((total - 1024) / 512) * 512));
   $('#tab').innerHTML = `<div class="tab-scroll"><div style="max-width:960px"><div class="set-group-title">Запуск</div><div class="set-list">
     <div class="set-item">${ic('image')}<div class="txt"><b>Иконка сервера</b><span>Видна в панели, в приложении на телефоне и в списке серверов Minecraft. Подойдёт любая картинка — она обрежется до квадрата 64×64</span></div>
       <div class="ctl auto"><div class="srv-icon big ${s.icon ? 'has-img' : ''}">${srvIco(s)}</div><button class="sm" onclick="pickIcon('${s.id}')">${ic('upload')}Выбрать…</button>${s.icon ? `<button class="sm ghost" onclick="setIcon('${s.id}', '')">${ic('trash')}Убрать</button>` : ''}</div></div>
     <div class="set-item">${ic('text')}<div class="txt"><b>Название</b><span>Отображается в панели; папка бэкапов называется так же</span></div><div class="ctl"><input id="c-name" value="${esc(s.name)}"></div></div>
-    <div class="set-item">${ic('memory')}<div class="txt"><b>Память</b><span>Максимальный размер кучи Java (-Xmx)</span></div><div class="ctl"><div class="ram-row" style="width:100%"><input type="range" id="c-ram" min="1024" max="${maxRam}" step="512" value="${s.ram}" oninput="$('#c-ramv').textContent=fmtMb(+this.value)"><span class="val" id="c-ramv">${fmtMb(s.ram)}</span></div></div></div>
-    <div class="set-item">${ic('wifi')}<div class="txt"><b>Порт</b><span>Также меняется в server.properties</span></div><div class="ctl"><input id="c-port" type="number" value="${s.port}" style="width:120px"></div></div>
+    <div class="set-item">${ic('memory')}<div class="txt"><b>Память</b><span>Максимальный размер кучи Java (-Xmx)</span></div><div class="ctl"><div class="ram-row" style="width:100%"><input type="range" id="c-ram" min="512" max="${maxRam}" step="512" value="${s.ram}" oninput="$('#c-ramv').textContent=fmtMb(+this.value)"><span class="val" id="c-ramv">${fmtMb(s.ram)}</span></div></div></div>
+    <div class="set-item">${ic('wifi')}<div class="txt"><b>Порт</b><span>Также меняется в server.properties</span></div><div class="ctl"><input id="c-port" type="number" required min="1" max="65535" step="1" value="${s.port}" style="width:120px"></div></div>
     <div class="set-item">${ic('zap')}<div class="txt"><b>Набор флагов JVM</b><span id="c-preset-d">${JVM_PRESETS.find((p) => p[0] === (s.jvmPreset || ''))[2]}</span></div><div class="ctl"><select id="c-preset" onchange="$('#c-preset-d').textContent=JVM_PRESETS.find(p=>p[0]===this.value)[2]">${JVM_PRESETS.map((p) => `<option value="${p[0]}" ${p[0] === (s.jvmPreset || '') ? 'selected' : ''} ${p[0] === 'zgc' && s.javaMajor && s.javaMajor < 21 ? 'disabled' : ''}>${p[1]}</option>`).join('')}</select></div></div>
     <div class="set-item">${ic('terminal')}<div class="txt"><b>Дополнительные аргументы JVM</b><span>Добавляются после набора флагов</span></div><div class="ctl"><input id="c-jvm" class="mono" value="${esc(s.jvmArgs)}" placeholder="—"></div></div>
     <div class="set-item">${ic('restart')}<div class="txt"><b>Автоперезапуск при сбое</b><span>Если сервер упал после минуты работы — поднять через 5 секунд</span></div><div class="ctl auto">${sw('c-ar', s.autoRestart)}</div></div>
@@ -983,7 +1188,9 @@ function tConfig(s) {
   </div></div></div>`;
 }
 async function saveConfig(id) {
-  const port = +$('#c-port').value, oldPort = srvById(id).port;
+  const field = $('#c-port');
+  if (!field.reportValidity() || !$('#c-ram').reportValidity()) return;
+  const port = field.valueAsNumber, oldPort = srvById(id).port;
   await saveSrv(id, { name: $('#c-name').value, ram: $('#c-ram').value, jvmArgs: $('#c-jvm').value, jvmPreset: $('#c-preset').value, autoRestart: $('#c-ar').checked, autoStart: $('#c-as').checked, port });
   if (port !== oldPort) await call('servers.saveProps', { id, props: { 'server-port': String(port) } }).catch(() => {});
   await loadServers(); renderNav();
@@ -1043,8 +1250,13 @@ async function newSet() {
 async function saveSet(id) { await api('sets.update', { id, patch: { name: $('#s-name').value, mcVersion: $('#s-ver').value, loader: $('#s-loader').value, loaderVersion: $('#s-lver').value } }); toast('Сохранено'); route(); }
 async function delSet(id) { if (await confirmDialog('Набор и его моды будут удалены из панели.', { title: 'Удалить набор?', ok: 'Удалить', danger: true })) { await api('sets.delete', { id }); go('sets'); } }
 async function applySet(id) {
-  if (!(await confirmDialog(`Папка mods клиента будет заменена модами набора. Старая папка сохранится как mods_backup_*.`, { title: 'Применить набор?', ok: 'Применить' }))) return;
-  const r = await api('sets.apply', { id }); alertDialog(r.message, 'Набор применён', 'checkCircle');
+  const choice = await modal({ title: 'Применить набор?', body: '<p>Папка mods клиента будет заменена модами набора. Последние три резервные копии хранятся рядом.</p>',
+    buttons: [{ label: 'Отмена', value: null }, { label: 'Без резервной копии', value: 'discard' },
+      { label: 'Применить', value: 'backup', cls: 'primary', default: true }] });
+  if (!choice) return;
+  if (choice === 'discard' && !await confirmDialog('После успешной замены прежняя папка mods будет удалена.',
+    { title: 'Применить без резервной копии?', ok: 'Применить без копии', danger: true })) return;
+  await api('sets.apply', { id, backup: choice === 'backup' }).catch(() => {});
 }
 async function fromServer(sid) {
   toast('Создаю набор из модов сервера…', 'info', 2500);
@@ -1304,7 +1516,7 @@ native.onDrop((p) => {
     const jars = (p.paths || []).filter((f) => /\.jar$/i.test(f));
     if (!jars.length) return toast('Перетащите файлы .jar', 'error');
     const kind = zone.dataset.drop;
-    addJars(kind, kind === 'mods' ? cur.id : cur.setId, jars).then(refreshMods).catch(() => {});
+    addJars(kind, kind === 'mods' ? cur.id : cur.setId, jars).then(() => refreshMods()).catch(() => {});
   }
 });
 if (!NATIVE) {
@@ -1313,7 +1525,7 @@ if (!NATIVE) {
   document.addEventListener('drop', (e) => {
     const z = $('[data-drop]'); if (!z) return; e.preventDefault(); z.classList.remove('over');
     const kind = z.dataset.drop;
-    addJars(kind, kind === 'mods' ? cur.id : cur.setId, [...e.dataTransfer.files].filter((f) => /\.jar$/i.test(f.name))).then(refreshMods).catch(() => {});
+    addJars(kind, kind === 'mods' ? cur.id : cur.setId, [...e.dataTransfer.files].filter((f) => /\.jar$/i.test(f.name))).then(() => refreshMods()).catch(() => {});
   });
 }
 // аптайм на экране обновляется раз в 30 секунд
@@ -1489,10 +1701,25 @@ const enchName = (e) => `${enchTitle(e.id)} ${ROMAN[e.lvl] || e.lvl}`;
 const potionName = (p) => NAMES.potion[short(p).replace(/^(long|strong)_/, '')] || short(p).replace(/_/g, ' ');
 function itemIcon(id) {
   const n = short(id);
-  // объёмные иконки как в игре → текстура предмета → текстура блока → подпись
-  return `<img src="https://mc.nerothe.com/img/1.21.4/minecraft_${n}.png" alt="" draggable="false"
-    onerror="if(!this.dataset.f){this.dataset.f=1;this.src='${MCA}/item/${n}.png'}else if(this.dataset.f==1){this.dataset.f=2;this.src='${MCA}/block/${n}.png'}else{this.replaceWith(Object.assign(document.createElement('span'),{className:'inv-txt',textContent:'${n.slice(0, 6)}'}))}">`;
+  if (!/^[a-z0-9_:.-]+$/.test(n)) return '<span class="inv-txt">' + esc(n.slice(0, 6)) + '</span>';
+  return '<img src="https://mc.nerothe.com/img/1.21.4/minecraft_' + encodeURIComponent(n) +
+    '.png" data-item-icon="' + esc(n) + '" alt="" draggable="false">';
 }
+document.addEventListener('error', (event) => {
+  const img = event.target;
+  const n = img.dataset?.itemIcon;
+  if (!n) return;
+  const attempt = +img.dataset.attempt || 0;
+  if (attempt < 2) {
+    img.dataset.attempt = attempt + 1;
+    img.src = MCA + (attempt ? '/block/' : '/item/') + encodeURIComponent(n) + '.png';
+  } else {
+    const text = document.createElement('span');
+    text.className = 'inv-txt';
+    text.textContent = n.slice(0, 6);
+    img.replaceWith(text);
+  }
+}, true);
 // ---------- цвет имени как в игре: свой цвет имени → редкость (зачарование поднимает на ступень) ----------
 const MC_COLORS = { black: '#000000', dark_blue: '#0000aa', dark_green: '#00aa00', dark_aqua: '#00aaaa', dark_red: '#aa0000', dark_purple: '#aa00aa', gold: '#ffaa00', gray: '#aaaaaa',
   dark_gray: '#555555', blue: '#5555ff', green: '#55ff55', aqua: '#55ffff', red: '#ff5555', light_purple: '#ff55ff', yellow: '#ffff55', white: '#ffffff' };

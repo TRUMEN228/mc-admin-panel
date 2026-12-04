@@ -13,21 +13,35 @@ fn enc(v: &Value) -> String { urlencoding::encode(&v.to_string()).into_owned() }
 
 // ---------- jar-файлы ----------
 fn list_jars(dir: &Path) -> Vec<Value> {
-    let mut v: Vec<Value> = std::fs::read_dir(dir).map(|r| r.flatten().filter_map(|e| {
-        let f = e.file_name().to_string_lossy().to_string();
-        let l = f.to_lowercase();
-        if !(l.ends_with(".jar") || l.ends_with(".jar.disabled")) { return None; }
-        Some(json!({ "file": f, "enabled": l.ends_with(".jar"), "size": e.metadata().map(|m| m.len()).unwrap_or(0) }))
-    }).collect()).unwrap_or_default();
-    v.sort_by_key(|x| x["file"].as_str().unwrap_or("").to_lowercase());
-    v
+    scan_jars(dir, false).unwrap_or_default()
 }
+
+fn scan_jars(dir: &Path, strict: bool) -> std::io::Result<Vec<Value>> {
+    let mut files = vec![];
+    for entry in std::fs::read_dir(dir)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if strict => return Err(e),
+            Err(_) => continue,
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        let lower = name.to_ascii_lowercase();
+        let enabled = lower.ends_with(".jar");
+        if !enabled && !lower.ends_with(".jar.disabled") { continue; }
+        files.push(json!({ "file": name, "enabled": enabled, "size": entry.metadata().map_or(0, |m| m.len()) }));
+    }
+    files.sort_by_key(|file| str_field(file, "file").to_ascii_lowercase());
+    Ok(files)
+}
+
 fn toggle(dir: &Path, file: &str) -> Res<()> {
+    let _guard = UpdateGuard::reserve(dir)?;
     let f = core::file_name(file);
     let to = match f.strip_suffix(".disabled") { Some(b) => b.to_string(), None => format!("{f}.disabled") };
     std::fs::rename(dir.join(&f), dir.join(to)).ctx("Переименование")
 }
 fn copy_in(dir: &Path, paths: &[String]) -> Res<Vec<String>> {
+    let _guard = UpdateGuard::reserve(dir)?;
     std::fs::create_dir_all(dir).ctx("")?;
     let mut out = vec![];
     for p in paths {
@@ -40,6 +54,7 @@ fn copy_in(dir: &Path, paths: &[String]) -> Res<Vec<String>> {
     Ok(out)
 }
 fn write_upload(dir: &Path, name: &str, b64: &str) -> Res<()> {
+    let _guard = UpdateGuard::reserve(dir)?;
     use base64::Engine;
     let n = core::file_name(name);
     if !n.to_lowercase().ends_with(".jar") { crate::bail!("Можно загружать только .jar"); }
@@ -52,12 +67,17 @@ fn write_upload(dir: &Path, name: &str, b64: &str) -> Res<()> {
 pub fn mods_dir(s: &servers::Server) -> PathBuf { Path::new(&s.dir).join(if s.loader == "paper" { "plugins" } else { "mods" }) }
 pub fn server_mods(id: &str) -> Res<Value> { let s = servers::get(id)?; let d = mods_dir(&s); Ok(json!({ "dir": d, "list": list_jars(&d) })) }
 pub fn toggle_server_mod(id: &str, f: &str) -> Res<()> { toggle(&mods_dir(&servers::get(id)?), f) }
-pub fn delete_server_mod(id: &str, f: &str) -> Res<()> { std::fs::remove_file(mods_dir(&servers::get(id)?).join(core::file_name(f))).ctx("Удаление") }
+pub fn delete_server_mod(id: &str, f: &str) -> Res<()> {
+    let dir = mods_dir(&servers::get(id)?);
+    let _guard = UpdateGuard::reserve(&dir)?;
+    std::fs::remove_file(dir.join(core::file_name(f))).ctx("Удаление")
+}
 pub fn add_server_files(id: &str, paths: &[String]) -> Res<Vec<String>> { copy_in(&mods_dir(&servers::get(id)?), paths) }
 pub fn upload_server_file(id: &str, name: &str, b64: &str) -> Res<()> { write_upload(&mods_dir(&servers::get(id)?), name, b64) }
 pub async fn install_server_mod(id: &str, provider: &str, pid: &str) -> Res<Vec<String>> {
     let s = servers::get(id)?;
     let d = mods_dir(&s);
+    let _guard = UpdateGuard::reserve(&d)?;
     tokio::fs::create_dir_all(&d).await.ctx("")?;
     providers::install(provider, pid, &s.mc_version, &s.loader, &d).await
 }
@@ -119,6 +139,7 @@ pub fn delete_set(id: &str) -> Res<()> {
     let s = get_set(id)?;
     if s.builtin { crate::bail!("Нельзя удалить встроенный набор"); }
     let dir = set_dir(id);
+    let _guard = UpdateGuard::reserve(&dir)?;
     SETS.lock().retain(|x| x.id != id);
     save_sets();
     if s.dir.is_none() { let _ = std::fs::remove_dir_all(dir); }
@@ -127,9 +148,15 @@ pub fn delete_set(id: &str) -> Res<()> {
 pub async fn install_set_mod(id: &str, provider: &str, pid: &str) -> Res<Vec<String>> {
     let s = get_set(id)?;
     if s.mc_version.is_empty() { crate::bail!("Сначала укажите версию Minecraft набора"); }
-    providers::install(provider, pid, &s.mc_version, &s.loader, &set_dir(id)).await
+    let dir = set_dir(id);
+    let _guard = UpdateGuard::reserve(&dir)?;
+    providers::install(provider, pid, &s.mc_version, &s.loader, &dir).await
 }
-pub fn delete_set_mod(id: &str, f: &str) -> Res<()> { std::fs::remove_file(set_dir(id).join(core::file_name(f))).ctx("Удаление") }
+pub fn delete_set_mod(id: &str, f: &str) -> Res<()> {
+    let dir = set_dir(id);
+    let _guard = UpdateGuard::reserve(&dir)?;
+    std::fs::remove_file(dir.join(core::file_name(f))).ctx("Удаление")
+}
 pub fn toggle_set_mod(id: &str, f: &str) -> Res<()> { toggle(&set_dir(id), f) }
 pub fn add_set_files(id: &str, paths: &[String]) -> Res<Vec<String>> { copy_in(&set_dir(id), paths) }
 pub fn upload_set_file(id: &str, name: &str, b64: &str) -> Res<()> { write_upload(&set_dir(id), name, b64) }
@@ -160,33 +187,90 @@ pub async fn set_from_server(sid: &str) -> Res<Value> {
     Ok(json!({ "set": set, "skipped": server_only.into_iter().collect::<Vec<_>>() }))
 }
 
-/// Применить набор: заменяет .minecraft/mods (чужая папка mods сохраняется в mods_backup_*).
-const MARK: &str = ".mcpanel-set";
-pub async fn apply_set(id: &str) -> Res<String> {
-    let s = get_set(id)?;
+/// Применяет набор через временную папку рядом с действующей mods.
+pub fn apply_set(id: &str, keep_backup: bool) -> Res<Value> {
+    let set = get_set(id)?;
     let mc = PathBuf::from(core::set_str("minecraftDir"));
-    let mods = mc.join("mods");
-    if !mc.exists() { crate::bail!("Папка .minecraft не найдена: {}", mc.display()); }
-    if mods.exists() {
-        if mods.join(MARK).exists() { tokio::fs::remove_dir_all(&mods).await.ctx("Очистка mods")?; }
-        else { tokio::fs::rename(&mods, mc.join(format!("mods_backup_{}", core::now_ms()))).await.ctx("Сохранение старой папки mods")?; }
-    }
-    if s.loader == "vanilla" { return Ok("Моды отключены — запускайте обычную версию в лаунчере.".into()); }
-    tokio::fs::create_dir_all(&mods).await.ctx("")?;
-    tokio::fs::write(mods.join(MARK), &s.name).await.ctx("")?;
     let src = set_dir(id);
-    let mut n = 0;
-    for m in list_jars(&src) {
-        if m["enabled"] == true { let f = m["file"].as_str().unwrap(); tokio::fs::copy(src.join(f), mods.join(f)).await.ctx("Копирование")?; n += 1; }
-    }
-    let msg = install_client_loader(&s).await.unwrap_or_else(|e| format!("Загрузчик не установлен: {e}"));
-    emit(json!({ "type": "sets" }));
-    Ok(format!("Скопировано модов: {n}. {msg}"))
+    let source_guard = UpdateGuard::reserve(&src)?;
+    let target_guard = if src.canonicalize().ok() == mc.join("mods").canonicalize().ok() && src.is_dir() {
+        None
+    } else { Some(UpdateGuard::reserve(&mc.join("mods"))?) };
+    let job = core::Job::new(format!("Применение набора «{}»", set.name));
+    let jid = job.id;
+    job.enable_cancel();
+    tauri::async_runtime::spawn(async move {
+        let _guards = (source_guard, target_guard);
+        let mut files = vec![];
+        let result = async {
+            let mut stage = mccore::mods_dir::Stage::new(&mc)?;
+            if set.loader != "vanilla" { files = scan_jars(&src, true).ctx(&format!("Чтение набора {}", src.display()))?; }
+            let items = files.iter().enumerate().map(|(i, file)| core::JobItem {
+                key: i.to_string(), title: str_field(file, "file").into(), detail: String::new(),
+                status: "wait", progress: 0, request: Value::Null, changed_files: vec![],
+            }).collect();
+            job.set_items(json!({ "kind": "applySet" }), items);
+            let mut kept = vec![false; files.len()];
+            let mut disabled = 0;
+            let mut duplicates = 0;
+            let mut warnings = vec![];
+            for (i, file) in files.iter().enumerate() {
+                if job.is_cancelled() { return Ok::<_, String>(None); }
+                let name = str_field(file, "file");
+                if file["enabled"] != true {
+                    disabled += 1;
+                    job.item(i, "skipped", "Выключен в наборе", 0);
+                    continue;
+                }
+                job.item(i, "copy", &format!("Копирование {} из {}", i + 1, files.len()), 0);
+                let copy = async {
+                    let path = stage.path(name, i)?;
+                    stage.copy(&src.join(name), &path).await?;
+                    stage.verify(name, i, file["size"].as_u64())
+                }.await;
+                let duplicate = match copy {
+                    Ok(duplicate) => duplicate,
+                    Err(e) => { job.item(i, "error", &e, 0); return Err(e); }
+                };
+                kept[i] = true;
+                job.item(i, "verify", "Готов к применению", 100);
+                if let Some(duplicate) = duplicate {
+                    duplicates += 1;
+                    kept[duplicate.skipped] = false;
+                    let message = format!("Дубликат «{}»: оставлен «{}»", str_field(&files[duplicate.skipped], "file"), duplicate.kept);
+                    job.item(duplicate.skipped, "skipped", &message, 0);
+                    warnings.push(message);
+                }
+                job.progress(90.0 * (i + 1) as f64 / files.len() as f64);
+            }
+            if !job.begin_commit() { return Ok(None); }
+            let report = stage.publish(".mcpanel-set", &set.name, keep_backup, |line| job.log(line))?;
+            drop(stage);
+            let copied = kept.iter().filter(|v| **v).count();
+            for (i, kept) in kept.into_iter().enumerate() {
+                if kept { job.item(i, "done", "Скопирован", 100); }
+            }
+            warnings.extend(report.warnings);
+            job.step(Some("Профиль загрузчика…"), Some(95.0));
+            let note = if set.loader == "vanilla" { "Моды отключены. Запустите обычную версию Minecraft.".into() }
+                else { install_client_loader(&set, &mc).await.unwrap_or_else(|e| format!("Загрузчик не установлен: {e}")) };
+            let backup = report.backup.as_ref().map(|p| p.display().to_string());
+            let backup_text = backup.as_deref().map_or_else(|| "копия не сохранена".into(), |p| format!("прежняя папка: {p}"));
+            let message = format!("Скопировано {copied} · выключено {disabled} · дубликатов {duplicates} · {backup_text}. {note}");
+            Ok(Some((message, json!({ "backup": backup, "copied": copied, "disabled": disabled, "duplicates": duplicates, "warnings": warnings }))))
+        }.await;
+        match result {
+            Ok(Some((message, data))) => { job.set_result(data); job.done(&message); }
+            Ok(None) => job.cancelled("Применение набора отменено. Действующая папка mods сохранена."),
+            Err(e) => job.fail(&e),
+        }
+    });
+    Ok(json!({ "job": jid }))
 }
+
 /// Установка загрузчика в клиент: Fabric — профиль напрямую, Forge/NeoForge — открывается официальный установщик.
-async fn install_client_loader(s: &ModSet) -> Res<String> {
+async fn install_client_loader(s: &ModSet, mc: &Path) -> Res<String> {
     if s.loader_version.is_empty() { return Ok("Версия загрузчика не указана — профиль лаунчера не создан.".into()); }
-    let mc = PathBuf::from(core::set_str("minecraftDir"));
     match s.loader.as_str() {
         "fabric" => {
             let prof = http::get_json(&format!("https://meta.fabricmc.net/v2/versions/loader/{}/{}/profile/json", s.mc_version, s.loader_version)).await?;
@@ -224,15 +308,349 @@ fn target(kind: &str, id: &str) -> Res<(PathBuf, String, String)> {
 pub async fn check_updates(kind: &str, id: &str) -> Res<Value> {
     let (d, mc, l) = target(kind, id)?;
     if mc.is_empty() { crate::bail!("Не указана версия Minecraft"); }
-    providers::check_updates(&d, &mc, &l).await
-}
-pub async fn apply_updates(kind: &str, id: &str, list: &Value) -> Res<Value> {
-    let (d, _, _) = target(kind, id)?;
-    let (mut ok, mut failed) = (vec![], vec![]);
-    for u in list.as_array().cloned().unwrap_or_default() {
-        match providers::apply_update(&d, &u).await { Ok(f) => ok.push(f), Err(e) => failed.push(format!("{}: {e}", u["file"].as_str().unwrap_or(""))) }
+    let _guard = UpdateGuard::reserve(&d)?;
+    let mut report = providers::check_updates(&d, &mc, &l).await?;
+    report["dir"] = json!(d);
+    let unknown = report["unknown"].as_array().cloned().unwrap_or_default();
+    if let Some(updates) = report["updates"].as_array_mut() {
+        for update in updates {
+            let from = str_field(update, "file");
+            if from.to_ascii_lowercase().ends_with(".disabled") { continue; }
+            let meta = mccore::modmeta::read_jar(&d.join(from));
+            let Some(id) = meta["id"].as_str() else { continue };
+            let new = str_field(update, "newFile");
+            let conflicts = unknown.iter().filter_map(Value::as_str).filter_map(|file| {
+                if !file.to_ascii_lowercase().ends_with(".jar") { return None; }
+                let path = d.join(file);
+                if mccore::modmeta::read_jar(&path)["id"].as_str()? != id { return None; }
+                let sha1 = mccore::sha1_hex(&std::fs::read(path).ok()?);
+                Some(LocalConflict { file: file.into(), replaces: new.into(), sha1 })
+            }).collect::<Vec<_>>();
+            update["conflicts"] = json!(conflicts);
+        }
     }
-    Ok(json!({ "updated": ok, "failed": failed }))
+    Ok(report)
+}
+struct UpdateGuard(PathBuf);
+static UPDATING: Lazy<Mutex<HashSet<PathBuf>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+impl UpdateGuard {
+    fn reserve(dir: &Path) -> Res<Self> {
+        let path = dir.canonicalize().ok().or_else(|| {
+            Some(dir.parent()?.canonicalize().ok()?.join(dir.file_name()?))
+        }).unwrap_or_else(|| dir.to_owned());
+        if !UPDATING.lock().insert(path.clone()) { crate::bail!("Папка модов занята другой операцией"); }
+        Ok(Self(path))
+    }
+}
+impl Drop for UpdateGuard {
+    fn drop(&mut self) { UPDATING.lock().remove(&self.0); }
+}
+
+struct SourceJar { filename: String, sha1: String }
+
+struct Replacement {
+    old: Option<SourceJar>,
+    name: String,
+    staged: PathBuf,
+    sha1: String,
+}
+
+struct UpdatePlan {
+    files: Vec<Replacement>,
+    graph: Vec<providers::Artifact>,
+}
+
+fn str_field<'a>(v: &'a Value, key: &str) -> &'a str { v[key].as_str().unwrap_or("") }
+
+struct UpdateCatalog<'a> {
+    installed: &'a [providers::InstalledMod],
+    mc: &'a str,
+    loader: &'a str,
+    selected: &'a HashMap<(String, String), String>,
+}
+
+async fn stage_update(u: &Value, catalog: &UpdateCatalog<'_>, stage: &Path, job: &core::Job, index: usize) -> Res<UpdatePlan> {
+    let UpdateCatalog { installed, mc, loader, selected } = *catalog;
+    let (provider, project, version) = (str_field(u, "provider"), str_field(u, "project"), str_field(u, "versionId"));
+    let filename = str_field(u, "file");
+    let existing = if filename.is_empty() { None } else {
+        Some(installed.iter().find(|m| m.filename == filename && m.provider == provider && m.project == project
+            && m.sha1 == str_field(u, "sha1")).ok_or("Исходный jar изменился или занят. Остановите Minecraft/сервер и проверьте обновления заново")?)
+    };
+    let disabled = existing.is_some_and(|m| m.filename.to_ascii_lowercase().ends_with(".disabled"));
+    let label = format!("{} → {}", str_field(u, "current"), str_field(u, "latest"));
+    job.item(index, "deps", &format!("{label} · зависимости"), 0);
+    let graph = providers::update_graph(provider, project, version, mc, loader, installed, selected).await?;
+    let mut files = vec![];
+    for (i, file) in graph.iter().enumerate() {
+        let matches: Vec<_> = installed.iter().filter(|m| m.provider == provider && m.project == file.project).collect();
+        if matches.len() > 1 {
+            let names = matches.iter().map(|m| m.filename.as_str()).collect::<Vec<_>>().join(", ");
+            crate::bail!("У проекта {} уже несколько JAR: {names}. Устраните дубликаты", file.project);
+        }
+        let old = if i == 0 { existing.or_else(|| matches.first().copied()) } else { matches.first().copied() };
+        if let Some(m) = old {
+            if m.filename.to_ascii_lowercase().ends_with(".disabled") && !(i == 0 && disabled) {
+                let title = u["title"].as_str().filter(|t| !t.is_empty()).or_else(|| u["file"].as_str()).unwrap_or(project);
+                crate::bail!("Обязательная зависимость {} выключена. Включите её вручную, она нужна для «{title}»", m.filename);
+            }
+            if m.version == file.version { continue; }
+        }
+        let name = if i == 0 && disabled { format!("{}.disabled", file.name) } else { file.name.clone() };
+        if files.iter().any(|r: &Replacement| r.name.eq_ignore_ascii_case(&name)) { crate::bail!("Совпадение имени jar: {name}"); }
+        let staged = stage.join(format!("{i}.jar"));
+        let detail = format!("{label} · {}", file.name);
+        job.item(index, "download", &detail, 0);
+        let sha1 = providers::download_artifact(file, &staged, |p| job.item(index, "download", &detail, (p * 100.0) as u32),
+            || job.item(index, "verify", &detail, 100)).await?;
+        let old = old.map(|m| SourceJar { filename: m.filename.clone(), sha1: m.sha1.clone() });
+        files.push(Replacement { old, name, staged, sha1 });
+    }
+    Ok(UpdatePlan { files, graph })
+}
+
+#[derive(Serialize)]
+struct LocalConflict { file: String, replaces: String, sha1: String }
+
+fn staged_conflicts(dir: &Path, files: &[Replacement], known: &[providers::InstalledMod]) -> Res<Vec<LocalConflict>> {
+    let artifacts: Vec<_> = files.iter().filter(|file| file.name.to_ascii_lowercase().ends_with(".jar")).filter_map(|file| {
+        let id = mccore::modmeta::read_jar(&file.staged)["id"].as_str()?.to_owned();
+        Some((file, id))
+    }).collect();
+    let mut conflicts = vec![];
+    for file in list_jars(dir).iter().filter(|f| f["enabled"] == true) {
+        let name = str_field(file, "file");
+        if known.iter().any(|m| m.filename.eq_ignore_ascii_case(name)) { continue; }
+        let path = dir.join(name);
+        let meta = mccore::modmeta::read_jar(&path);
+        let Some(id) = meta["id"].as_str() else { continue };
+        if let Some((new, _)) = artifacts.iter().find(|(_, id2)| id == id2) {
+            let sha1 = mccore::sha1_hex(&std::fs::read(&path).ctx(&format!("Проверка локального JAR «{name}»"))?);
+            if name.eq_ignore_ascii_case(&new.name) && sha1 == new.sha1 { continue; }
+            conflicts.push(LocalConflict { file: name.into(), replaces: new.name.clone(), sha1 });
+        }
+    }
+    Ok(conflicts)
+}
+
+#[derive(Default)]
+struct ConflictChanges { disabled: Vec<Replacement>, retired: Vec<SourceJar>, messages: Vec<String> }
+
+fn prepare_conflict_changes(dir: &Path, stage: &Path, conflicts: &[LocalConflict], request: &Value) -> Res<ConflictChanges> {
+    let mut changes = ConflictChanges::default();
+    for (i, conflict) in conflicts.iter().enumerate() {
+        let action = request["conflictActions"].as_array().into_iter().flatten().find(|action| {
+            action["file"] == conflict.file && action["sha1"] == conflict.sha1
+        });
+        let old = SourceJar { filename: conflict.file.clone(), sha1: conflict.sha1.clone() };
+        match action.and_then(|a| a["action"].as_str()) {
+            Some("disable") => {
+                let staged = stage.join(format!("conflict-{i}.jar"));
+                std::fs::copy(dir.join(&conflict.file), &staged).ctx("Подготовка отключения локального JAR")?;
+                verify_source(stage, &SourceJar { filename: format!("conflict-{i}.jar"), sha1: conflict.sha1.clone() })?;
+                let name = format!("{}.disabled", conflict.file);
+                changes.disabled.push(Replacement { old: Some(old), name, staged, sha1: conflict.sha1.clone() });
+                changes.messages.push(format!("Отключён «{}»", conflict.file));
+            }
+            Some("remove") => {
+                changes.retired.push(old);
+                changes.messages.push(format!("Убран из mods «{}», копия сохранена", conflict.file));
+            }
+            _ => crate::bail!("Конфликт: «{}» ↔ «{}». Выберите действие для локального JAR", conflict.file, conflict.replaces),
+        }
+    }
+    Ok(changes)
+}
+
+fn verify_source(dir: &Path, old: &SourceJar) -> Res<()> {
+    let bytes = std::fs::read(dir.join(&old.filename)).ctx("Исходный JAR изменился или недоступен")?;
+    if mccore::sha1_hex(&bytes) != old.sha1 { crate::bail!("Файл «{}» изменился во время подготовки", old.filename); }
+    Ok(())
+}
+
+fn publish_update<'a>(dir: &Path, backup: &Path, files: impl IntoIterator<Item = &'a Replacement>, retired: &[SourceJar]) -> Res<Vec<String>> {
+    std::fs::create_dir_all(backup).ctx("Папка резервных копий jar")?;
+    let files: Vec<_> = files.into_iter().collect();
+    let removed: HashSet<_> = files.iter().filter_map(|f| f.old.as_ref()).chain(retired)
+        .map(|old| old.filename.to_ascii_lowercase()).collect();
+    let mut needed = vec![];
+    let mut destinations = HashSet::new();
+    for f in files {
+        if !destinations.insert(f.name.to_ascii_lowercase()) { crate::bail!("Совпадение имени JAR: {}", f.name); }
+        let dest = dir.join(&f.name);
+        let already = dest.is_file() && mccore::sha1_hex(&std::fs::read(&dest).ctx("Чтение текущего jar")?) == f.sha1;
+        if already && f.old.as_ref().map_or(true, |old| old.filename.eq_ignore_ascii_case(&f.name) || !dir.join(&old.filename).exists()) {
+            continue;
+        }
+        if dest.exists() && !removed.contains(&f.name.to_ascii_lowercase()) {
+            crate::bail!("Файл «{}» уже существует", f.name);
+        }
+        if let Some(old) = &f.old { verify_source(dir, old)?; }
+        needed.push(f);
+    }
+    for old in retired { verify_source(dir, old)?; }
+    let mut moved = vec![];
+    let mut installed = vec![];
+    let result = (|| -> Res<()> {
+        for old in needed.iter().filter_map(|f| f.old.as_ref()).chain(retired) {
+            let source = dir.join(&old.filename);
+            let saved = backup.join(&old.filename);
+            std::fs::rename(&source, &saved).ctx(&format!("Не удалось заменить «{}». Закройте Minecraft или остановите сервер", old.filename))?;
+            moved.push((source, saved));
+        }
+        for f in needed {
+            let dest = dir.join(&f.name);
+            if dest.exists() { crate::bail!("Файл «{}» уже существует", f.name); }
+            std::fs::rename(&f.staged, &dest).ctx("Установка проверенного jar")?;
+            installed.push(dest);
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let mut errors = vec![];
+        for p in installed.into_iter().rev() {
+            if let Err(e) = std::fs::remove_file(&p) { errors.push(format!("{}: {e}", p.display())); }
+        }
+        for (old, saved) in moved.into_iter().rev() {
+            if old.exists() { errors.push(format!("{}: путь занят", old.display())); }
+            else if let Err(e) = std::fs::rename(saved, &old) { errors.push(format!("{}: {e}", old.display())); }
+        }
+        if !errors.is_empty() { crate::bail!("{e}. Ошибка отката: {}. Резервные копии: {}", errors.join(", "), backup.display()); }
+        return Err(e);
+    }
+    Ok(installed.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect())
+}
+
+pub async fn check_deps(kind: &str, id: &str) -> Res<Value> {
+    let (dir, mc, loader) = target(kind, id)?;
+    let _guard = UpdateGuard::reserve(&dir)?;
+    let installed = providers::installed_mods(&dir).await?;
+    Ok(json!(providers::missing_dependencies(&installed, &mc, &loader)))
+}
+
+pub fn apply_updates(kind: &str, id: &str, list: &Value) -> Res<Value> {
+    if kind != "mods" && kind != "sets" { crate::bail!("Неверный тип папки модов"); }
+    let (dir, mc, loader) = target(kind, id)?;
+    if mc.is_empty() { crate::bail!("Не указана версия Minecraft"); }
+    let list = list.as_array().filter(|l| !l.is_empty()).ok_or("Выберите моды для обновления")?.clone();
+    std::fs::create_dir_all(&dir).ctx("Создание папки модов")?;
+    let guard = UpdateGuard::reserve(&dir)?;
+    let job = core::Job::new("Обновление модов");
+    job.enable_cancel();
+    let jid = job.id;
+    let items = list.iter().enumerate().map(|(i, u)| core::JobItem {
+        key: i.to_string(), title: u["title"].as_str().or_else(|| u["file"].as_str()).unwrap_or("Мод").into(),
+        detail: format!("{} → {}", str_field(u, "current"), str_field(u, "latest")),
+        status: "wait", progress: 0, request: u.clone(), changed_files: vec![],
+    }).collect();
+    job.set_items(json!({ "kind": kind, "id": id }), items);
+    tauri::async_runtime::spawn(async move {
+        let stamp = core::new_id();
+        let stage = dir.join(".update-tmp").join(&stamp);
+        let backups = dir.join(".update-backup").join(&stamp);
+        let total = list.len();
+        let mut ok = 0;
+        let mut failed = 0;
+        let mut conflict_report = vec![];
+        let prepared = async {
+            let installed = providers::installed_mods(&dir).await?;
+            let mut manifest = vec![];
+            for jar in list_jars(&dir) {
+                let file = str_field(&jar, "file");
+                let info = installed.iter().find(|m| m.filename == file);
+                let sha1 = if let Some(info) = info { Some(info.sha1.clone()) } else {
+                    std::fs::read(dir.join(file)).ok().map(|bytes| mccore::sha1_hex(&bytes))
+                };
+                manifest.push(json!({ "file": file, "sha1": sha1, "project": info.map(|m| &m.project),
+                    "provider": info.map(|m| m.provider), "version": info.map(|m| &m.version) }));
+            }
+            core::write_json(&dir.join(format!(".mcpanel-update-{stamp}.json")), &manifest)?;
+            let selected: HashMap<_, _> = list.iter().filter_map(|u| {
+                let (provider, project, version) = (str_field(u, "provider"), str_field(u, "project"), str_field(u, "versionId"));
+                if project.is_empty() || version.is_empty() { return None; }
+                Some(((provider.to_owned(), project.to_owned()), version.to_owned()))
+            }).collect();
+            let catalog = UpdateCatalog { installed: &installed, mc: &mc, loader: &loader, selected: &selected };
+            let mut plans = vec![];
+            for (i, u) in list.iter().enumerate() {
+                if job.is_cancelled() { break; }
+                plans.push(stage_update(u, &catalog, &stage.join(i.to_string()), &job, i).await);
+                job.progress(50.0 * (i + 1) as f64 / total as f64);
+            }
+            Ok::<_, String>((plans, installed))
+        }.await;
+        match prepared {
+            Ok((plans, installed)) => {
+                let selected: HashMap<_, _> = list.iter().zip(&plans).filter_map(|(u, plan)| {
+                    let root = plan.as_ref().ok()?.graph.first()?;
+                    Some(((str_field(u, "provider"), root.project.as_str()), root.version.as_str()))
+                }).collect();
+                let mut published = HashMap::new();
+                for (i, plan) in plans.iter().enumerate() {
+                    if job.is_cancelled() { break; }
+                    let result = plan.as_ref().map_err(Clone::clone).and_then(|p| {
+                        let provider = str_field(&list[i], "provider");
+                        for file in &p.graph {
+                            let key = (provider, file.project.as_str());
+                            if selected.get(&key).or_else(|| published.get(&key)).is_some_and(|v| *v != file.version) {
+                                crate::bail!("Конфликт версий обязательной зависимости {}", file.project);
+                            }
+                        }
+                        let conflicts = staged_conflicts(&dir, &p.files, &installed)?;
+                        job.item_conflicts(i, json!(conflicts));
+                        let changes = prepare_conflict_changes(&dir, &stage.join(i.to_string()), &conflicts, &list[i]).inspect_err(|e| conflict_report.push(e.clone()))?;
+                        let mut changed = publish_update(&dir, &backups.join(i.to_string()), p.files.iter().chain(&changes.disabled), &changes.retired)?;
+                        changed.extend(conflicts.into_iter().map(|old| old.file));
+                        conflict_report.extend(changes.messages.iter().cloned());
+                        for f in &p.graph { published.insert((provider, f.project.as_str()), f.version.as_str()); }
+                        Ok((changed, changes.messages))
+                    });
+                    let label = list[i]["title"].as_str().or_else(|| list[i]["file"].as_str()).unwrap_or("Мод");
+                    match result {
+                        Ok((files, messages)) => {
+                            ok += 1;
+                            let detail = if files.is_empty() { "Актуальная версия уже установлена".to_owned() } else {
+                                let (old, new) = (str_field(&list[i], "current"), str_field(&list[i], "latest"));
+                                if old.is_empty() || new.is_empty() { files.join(", ") } else { format!("{old} → {new}") }
+                            };
+                            let detail = std::iter::once(detail).chain(messages).collect::<Vec<_>>().join(" · ");
+                            job.item_result(i, "done", &detail, files, label);
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            job.item_result(i, "error", &e, vec![], label);
+                        }
+                    }
+                    job.progress(50.0 + 49.0 * (i + 1) as f64 / total as f64);
+                }
+            }
+            Err(e) if !job.is_cancelled() => {
+                failed = total;
+                for i in 0..total { job.item(i, "error", &e, 0); }
+                job.log(&e);
+            }
+            Err(_) => {}
+        }
+        let _ = tokio::fs::remove_dir_all(&stage).await;
+        drop(guard);
+        let summary = format!("Готово {ok} из {total} · ошибок {failed}");
+        job.set_result(json!({ "conflicts": conflict_report }));
+        let with_conflicts = |message: String| std::iter::once(message).chain(conflict_report.iter().cloned()).collect::<Vec<_>>().join("\n");
+        if !job.begin_commit() {
+            job.cancelled(&with_conflicts(format!("Обновление отменено, применено {ok} из {total} · ошибок {failed}")));
+        } else if failed == 0 { job.done(&with_conflicts(summary)); } else { job.fail(&with_conflicts(summary)); }
+    });
+    Ok(json!({ "job": jid }))
+}
+
+pub async fn repair_deps(kind: &str, id: &str) -> Res<Value> {
+    let issues = check_deps(kind, id).await?;
+    let mut seen = HashSet::new();
+    let requests = issues.as_array().into_iter().flatten().filter_map(|issue| {
+        let key = (str_field(issue, "provider"), str_field(issue, "requires"), str_field(issue, "versionId"));
+        seen.insert(key).then(|| json!({ "title": key.1, "provider": key.0, "project": key.1, "versionId": key.2 }))
+    }).collect::<Vec<_>>();
+    apply_updates(kind, id, &json!(requests))
 }
 
 // ---------- сборки .mrpack (например, от MC Mod Collector) ----------
@@ -283,4 +701,64 @@ pub fn install_pack_to_server(id: &str, path: &str) -> Res<Value> {
         job.finish(&r, "Сборка установлена — запустите сервер");
     });
     Ok(json!({ "job": jid }))
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn jar_replacement_rolls_back_after_partial_publish() {
+        let root = std::env::temp_dir().join(format!("mcpanel-update-{}", core::new_id()));
+        std::fs::create_dir(&root).unwrap();
+        let jar = root.join("mod.jar");
+        let staged = root.join("staged");
+        let backup = root.join("backup");
+        std::fs::write(&jar, b"old").unwrap();
+        std::fs::write(&staged, b"new").unwrap();
+        let update = Replacement {
+            old: Some(SourceJar { filename: "mod.jar".into(), sha1: mccore::sha1_hex(b"old") }),
+            name: "mod.jar".into(), staged: staged.clone(), sha1: mccore::sha1_hex(b"new"),
+        };
+        let missing = Replacement { old: None, name: "dep.jar".into(), staged: root.join("absent"), sha1: String::new() };
+        assert!(publish_update(&root, &backup, &[update, missing], &[]).is_err());
+        assert_eq!(std::fs::read(&jar).unwrap(), b"old");
+        assert!(!root.join("dep.jar").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn a_local_conflict_needs_consent_and_can_be_disabled() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("mcpanel-conflict-{}", core::new_id()));
+        let mods = root.join("mods");
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir(&stage).unwrap();
+        let local = mods.join("manual.jar");
+        let replacement = stage.join("incoming.jar");
+        for (path, version) in [(&local, "1.0"), (&replacement, "2.0")] {
+            let mut jar = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+            jar.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default()).unwrap();
+            write!(jar, "{}", json!({ "id": "testmod", "version": version })).unwrap();
+            jar.finish().unwrap();
+        }
+        let bytes = std::fs::read(&local).unwrap();
+        let file = Replacement { old: None, name: "updated.jar".into(), staged: replacement.clone(),
+            sha1: mccore::sha1_hex(&std::fs::read(replacement).unwrap()) };
+        let files = [file];
+        let conflicts = staged_conflicts(&mods, &files, &[]).unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert!(prepare_conflict_changes(&mods, &stage, &conflicts, &json!({})).is_err());
+        assert_eq!(std::fs::read(&local).unwrap(), bytes);
+        let changes = prepare_conflict_changes(&mods, &stage, &conflicts, &json!({
+            "conflictActions": [{ "file": "manual.jar", "sha1": conflicts[0].sha1, "action": "disable" }]
+        })).unwrap();
+        publish_update(&mods, &root.join("backup"), files.iter().chain(&changes.disabled), &changes.retired).unwrap();
+        assert!(mods.join("updated.jar").exists());
+        assert!(!local.exists());
+        assert_eq!(std::fs::read(mods.join("manual.jar.disabled")).unwrap(), bytes);
+        assert_eq!(std::fs::read(root.join("backup/manual.jar")).unwrap(), bytes);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
 }

@@ -5,45 +5,66 @@ use mccore::{http, Ctx, Res};
 use serde_json::json;
 use std::path::PathBuf;
 
-/// Метка папки mods, созданной сборщиком: такую можно заменять без резервной копии.
+/// Метка папки mods, созданной сборщиком.
 const MARK: &str = ".mccollector-pack";
 
-pub fn install(id: &str) -> Res<u64> {
+pub fn install(id: &str, keep_backup: bool) -> Res<u64> {
     let p = packs::load(id)?;
     let job = Job::new(format!("Установка «{}» в Minecraft", p.name));
     let jid = job.id;
     tauri::async_runtime::spawn(async move {
-        let r: Res<String> = async {
+        let r: Res<(String, serde_json::Value)> = async {
             let mc = PathBuf::from(core::set_str("minecraftDir"));
-            if !mc.exists() { mccore::bail!("Папка Minecraft не найдена: {}. Укажите её в настройках.", mc.display()); }
-            let mods = mc.join("mods");
-            if mods.exists() {
-                if mods.join(MARK).exists() || mods.join(".mcpanel-set").exists() { tokio::fs::remove_dir_all(&mods).await.ctx("Очистка mods")?; }
-                else {
-                    let b = format!("mods_backup_{}", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"));
-                    tokio::fs::rename(&mods, mc.join(&b)).await.ctx("Сохранение старой папки mods")?;
-                    job.step(Some(&format!("Прежняя папка mods сохранена как {b}")), None);
-                }
-            }
-            tokio::fs::create_dir_all(&mods).await.ctx("")?;
-            tokio::fs::write(mods.join(MARK), &p.name).await.ctx("")?;
+            let mut stage = mccore::mods_dir::Stage::new(&mc)?;
             let list: Vec<_> = p.mods.iter().filter(|m| m["client"] != "unsupported").collect();
-            let total = list.len().max(1);
+            let skipped = p.mods.len() - list.len();
+            let mut downloaded = 0;
+            let mut copied = 0;
+            let mut warnings = vec![];
             for (i, m) in list.iter().enumerate() {
-                let name = mccore::file_name(m["file"]["name"].as_str().unwrap_or(""));
-                job.step(Some(&name), Some(i as f64 / total as f64 * 90.0));
+                let name = m["file"]["name"].as_str().ok_or("У мода нет имени файла")?;
+                let dest = stage.path(name, i)?;
+                job.step(Some(&format!("Файл {} из {} · {name}", i + 1, list.len())), Some(i as f64 / list.len() as f64 * 90.0));
                 if m["source"] == "file" {
-                    tokio::fs::copy(DATA.join("packs").join(&p.id).join("files").join(&name), mods.join(&name)).await.ctx(&name)?;
+                    stage.copy(&DATA.join("packs").join(&p.id).join("files").join(name), &dest).await?;
+                    copied += 1;
                 } else {
-                    http::download(m["file"]["url"].as_str().unwrap_or(""), &mods.join(&name), |_| {}).await.map_err(|e| format!("{name}: {e}"))?;
+                    http::download(m["file"]["url"].as_str().unwrap_or(""), &dest, |_| {}).await.map_err(|e| format!("{name}: {e}"))?;
+                    downloaded += 1;
+                }
+                if let Some(sha1) = m["file"]["sha1"].as_str().filter(|s| !s.is_empty()) {
+                    let bytes = tokio::fs::read(&dest).await.ctx("Проверка SHA-1")?;
+                    if !mccore::sha1_hex(&bytes).eq_ignore_ascii_case(sha1) { mccore::bail!("Контрольная сумма «{name}» не совпадает"); }
+                }
+                if let Some(duplicate) = stage.verify(name, i, m["file"]["size"].as_u64())? {
+                    let old = list[duplicate.skipped]["file"]["name"].as_str().unwrap_or("");
+                    warnings.push(format!("Дубликат «{old}»: оставлен «{}»", duplicate.kept));
                 }
             }
-            job.step(Some("Профиль загрузчика..."), Some(95.0));
+            let duplicates = warnings.len();
+            let report = stage.publish(MARK, &p.name, keep_backup, |line| job.step(Some(line), None))?;
+            drop(stage);
+            warnings.extend(report.warnings);
+            job.step(Some("Профиль загрузчика…"), Some(95.0));
             let note = loader_profile(&p, &mc).await.unwrap_or_else(|e| format!("Загрузчик не установлен: {e}"));
-            Ok(format!("Установлено модов: {}. {note}", list.len()))
+            let backup = report.backup.as_ref().map(|p| p.display().to_string());
+            let backup_text = backup.as_deref().map_or_else(|| "копия не сохранена".into(), |p| format!("прежняя папка: {p}"));
+            let message = format!("Установлено {} · скачано {downloaded} · скопировано {copied} · пропущено {} · {backup_text}. {note}",
+                list.len() - duplicates, skipped + duplicates);
+            Ok((message, json!({ "backup": backup, "warnings": warnings })))
         }.await;
-        job.finish(&r);
-        emit(json!({ "type": "installed", "id": p.id, "ok": r.is_ok(), "message": r.unwrap_or_else(|e| e) }));
+        match r {
+            Ok((message, report)) => {
+                let warnings = report["warnings"].as_array().into_iter().flatten().filter_map(|line| line.as_str()).collect::<Vec<_>>().join("\n");
+                let summary = if warnings.is_empty() { message } else { format!("{message}\n{warnings}") };
+                job.finish(&Ok(summary.clone()));
+                emit(json!({ "type": "installed", "id": p.id, "ok": true, "message": summary, "report": report }));
+            }
+            Err(e) => {
+                job.finish(&Err(e.clone()));
+                emit(json!({ "type": "installed", "id": p.id, "ok": false, "message": e }));
+            }
+        }
     });
     Ok(jid)
 }

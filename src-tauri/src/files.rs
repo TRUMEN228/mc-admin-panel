@@ -47,11 +47,25 @@ pub fn read(id: &str, rel: &str) -> Res<Value> {
     Ok(json!({ "text": text, "size": m.len() }))
 }
 
-pub fn write(id: &str, rel: &str, text: &str) -> Res<()> {
+pub fn write(id: &str, rel: &str, text: Option<&str>) -> Res<()> {
+    let text = text.ok_or("Укажите текст файла")?;
+    if text.is_empty() { crate::bail!("Укажите непустой текст файла"); }
     let (_, p) = resolve(id, rel)?;
     if !p.is_file() { crate::bail!("Файл не найден"); }
     if !editable(&p.file_name().unwrap_or_default().to_string_lossy()) { crate::bail!("Этот тип файлов не редактируется"); }
     // резервная копия предыдущей версии на случай ошибки в конфиге
-    let _ = std::fs::copy(&p, p.with_extension(format!("{}.bak", p.extension().and_then(|e| e.to_str()).unwrap_or(""))));
-    std::fs::write(&p, text).ctx("Запись файла")
+    let _lock = CONFIG_WRITE.lock();
+    replace_config(&p, text)
+}
+
+pub(crate) static CONFIG_WRITE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+pub(crate) fn replace_config(p: &Path, text: &str) -> Res<()> {
+    if p.exists() {
+        let bak = p.with_extension(format!("{}.bak", p.extension().and_then(|e| e.to_str()).unwrap_or("")));
+        crate::core::write_atomic(&bak, &std::fs::read(p).ctx("Чтение предыдущей версии")?)?;
+    }
+    crate::core::write_atomic(p, text.as_bytes())?;
+    if std::fs::read(p).ctx("Проверка записи")? != text.as_bytes() { crate::bail!("Содержимое файла изменилось после записи"); }
+    Ok(())
 }

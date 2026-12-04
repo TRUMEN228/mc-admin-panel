@@ -16,6 +16,7 @@ pub async fn dispatch(cmd: &str, a: Value, web: bool) -> Res<Value> {
         "settings.get" => Ok(core::settings()),
         "settings.save" => core::save_settings(a),
         "system.info" => { let mut v = servers::system_info(); v["web"] = json!(web); Ok(v) }
+        "jobs.cancel" => { core::Job::cancel(a["id"].as_u64().ok_or("Укажите номер задачи")?)?; ok() }
         "jobs" => Ok(json!(core::jobs())),
         "mobile.pairStart" => { if web { crate::bail!("Привязка телефона — только в самой панели"); } crate::mobile::pair_start() }
         "mobile.pairCancel" => { crate::mobile::pair_cancel(); ok() }
@@ -34,7 +35,9 @@ pub async fn dispatch(cmd: &str, a: Value, web: bool) -> Res<Value> {
             crate::modmeta::for_dir(&dir).await
         }
         "updates.check" => mods::check_updates(&s("kind"), &id).await,
-        "updates.apply" => mods::apply_updates(&s("kind"), &id, &a["list"]).await,
+        "updates.apply" => mods::apply_updates(&s("kind"), &id, &a["list"]),
+        "mods.checkDeps" => mods::check_deps(&s("kind"), &id).await,
+        "mods.repairDeps" => mods::repair_deps(&s("kind"), &id).await,
 
         // ---- сборки .mrpack ----
         "pack.inspect" => {
@@ -82,7 +85,7 @@ pub async fn dispatch(cmd: &str, a: Value, web: bool) -> Res<Value> {
         "net.check" => network::check(&id).await,
         "files.list" => files::list(&id, &s("path")),
         "files.read" => files::read(&id, &s("path")),
-        "files.write" => { files::write(&id, &s("path"), &s("text"))?; ok() }
+        "files.write" => { files::write(&id, &s("path"), a["text"].as_str())?; ok() }
         "servers.command" => { servers::command(&id, &s("cmd")).await?; ok() }
         "servers.log" => Ok(servers::log(&id)),
         "servers.props" => servers::read_props(&id),
@@ -114,7 +117,7 @@ pub async fn dispatch(cmd: &str, a: Value, web: bool) -> Res<Value> {
         "sets.deleteMod" => { mods::delete_set_mod(&id, &s("file"))?; ok() }
         "sets.addFiles" => { if web { crate::bail!("Недоступно в веб-режиме"); } Ok(json!(mods::add_set_files(&id, &strs(&a, "paths"))?)) }
         "sets.upload" => { mods::upload_set_file(&id, &s("name"), &s("data"))?; ok() }
-        "sets.apply" => Ok(json!({ "message": mods::apply_set(&id).await? })),
+        "sets.apply" => mods::apply_set(&id, a["backup"].as_bool().unwrap_or(true)),
         "sets.import" => importer::import_sets(&s("path")),
         "sets.importPack" => mods::import_pack_as_set(&s("path")),
         "servers.installPack" => mods::install_pack_to_server(&id, &s("path")),

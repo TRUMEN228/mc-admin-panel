@@ -386,6 +386,15 @@ code, .code { font-family: var(--mono); font-size: 12.5px; background: var(--car
 .job .top b { flex: 1; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .job .bar { margin: 9px 0 6px; height: 4px; }
 .job .l { font-size: 12px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.job .bar > i { animation: none; transition: width .3s linear; }
+.job [hidden], .tab-dirty[hidden] { display: none; }
+.job-live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.job-items { max-height: 220px; margin-top: 6px; }
+.job-summary { margin-top: 6px; }
+.job-item { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, 1.4fr); align-items: center; gap: 6px; }
+.job-item.error { color: var(--red); }
+.job-item .job-item-detail { display: block; min-width: 0; text-align: left; }
+.job-item .job-item-detail:disabled { opacity: 1; cursor: default; }
 .job.done .top .ic { color: var(--accent); } .job.error .top .ic { color: var(--red); } .job.error .bar > i { background: var(--red); }
 .job.running .bar > i { background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 60%, #fff)); }
 

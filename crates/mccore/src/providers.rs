@@ -169,11 +169,13 @@ fn mr_install(pid: String, mc: String, loader: String, dir: PathBuf, done: Done)
 }
 
 async fn cf_file(mod_id: &str, mc: &str, loader: &str) -> Res<Value> {
-    let mut url = format!("/mods/{mod_id}/files?pageSize=1");
+    let mut url = format!("/mods/{mod_id}/files?pageSize=50");
     if !mc.is_empty() && !is_plugin(loader) { url += &format!("&gameVersion={mc}"); }
     if let Some(l) = cf_loader(loader) { url += &format!("&modLoaderType={l}"); }
     let r = cf_get(&url).await?;
-    r["data"].get(0).cloned().ok_or("Нет файла под эту версию".into())
+    let files = r["data"].as_array().ok_or("Неверный список файлов CurseForge")?;
+    files.iter().max_by_key(|f| (f["releaseType"] == 1, f["fileDate"].as_str(), f["id"].as_u64()))
+        .cloned().ok_or("Нет файла под эту версию".into())
 }
 /// Прямая ссылка: если автор запретил стороннюю загрузку, downloadUrl пуст — берём CDN.
 fn cf_url(f: &Value) -> String {
@@ -249,7 +251,7 @@ pub fn murmur2_cf(data: &[u8]) -> u32 {
 
 /// Проверяет, для каких .jar в папке есть новые версии под версию MC и загрузчик.
 pub async fn check_updates(dir: &Path, mc: &str, loader: &str) -> Res<Value> {
-    let jars: Vec<String> = core::ls(dir).into_iter().filter(|f| f.to_lowercase().ends_with(".jar")).collect();
+    let jars: Vec<String> = core::ls(dir).into_iter().filter(|f| jar_file(f)).collect();
     if jars.is_empty() { return Ok(json!({ "updates": [], "checked": 0, "unknown": [] })); }
     let data: HashMap<String, Vec<u8>> = jars.iter().filter_map(|f| std::fs::read(dir.join(f)).ok().map(|b| (f.clone(), b))).collect();
     let by_hash: HashMap<String, String> = data.iter().map(|(f, b)| (sha1_smol::Sha1::from(b).digest().to_string(), f.clone())).collect();
@@ -274,7 +276,7 @@ pub async fn check_updates(dir: &Path, mc: &str, loader: &str) -> Res<Value> {
                 let f = files.iter().find(|x| x["primary"] == true).or(files.first()).cloned().unwrap_or(json!({}));
                 pids.push(v["project_id"].clone());
                 updates.push(json!({ "file": file, "provider": "modrinth", "project": v["project_id"], "current": v["version_number"], "latest": new["version_number"],
-                    "newFile": f["filename"], "url": f["url"] }));
+                    "versionId": new["id"], "currentId": v["id"], "sha1": h, "newFile": f["filename"], "url": f["url"] }));
             }
         }
     }
@@ -300,7 +302,8 @@ pub async fn check_updates(dir: &Path, mc: &str, loader: &str) -> Res<Value> {
                     if let Ok(nf) = cf_file(&mod_id, mc, loader).await {
                         if nf["id"] != m["file"]["id"] {
                             updates.push(json!({ "file": file, "provider": "curseforge", "project": mod_id, "title": m["file"]["displayName"],
-                                "current": m["file"]["displayName"], "latest": nf["displayName"], "newFile": nf["fileName"], "url": cf_url(&nf) }));
+                                "current": m["file"]["displayName"], "latest": nf["displayName"], "versionId": nf["id"].to_string(), "currentId": m["file"]["id"].to_string(),
+                                "prerelease": nf["releaseType"] != 1, "sha1": core::sha1_hex(&data[*file]), "newFile": nf["fileName"], "url": cf_url(&nf) }));
                         }
                     }
                 }
@@ -311,13 +314,214 @@ pub async fn check_updates(dir: &Path, mc: &str, loader: &str) -> Res<Value> {
     Ok(json!({ "updates": updates, "checked": jars.len(), "unknown": unknown }))
 }
 
-/// Скачивает новую версию и удаляет старый файл.
-pub async fn apply_update(dir: &Path, u: &Value) -> Res<String> {
-    let old = core::file_name(u["file"].as_str().unwrap_or(""));
-    let url = u["url"].as_str().ok_or("Нет ссылки на файл")?;
-    let new = download_named(url, dir, u["newFile"].as_str().unwrap_or(&old)).await?;
-    if !old.is_empty() && old != new { let _ = tokio::fs::remove_file(dir.join(&old)).await; }
-    Ok(new)
+fn jar_file(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.ends_with(".jar") || name.ends_with(".jar.disabled")
+}
+
+#[derive(Clone, Debug)]
+pub struct Artifact {
+    pub project: String,
+    pub version: String,
+    pub name: String,
+    url: String,
+    pub sha1: String,
+    size: Option<u64>,
+    requirements: Vec<Requirement>,
+    raw: Value,
+}
+#[derive(Clone, Debug)]
+struct Requirement { project: String, version: String }
+
+fn field<'a>(v: &'a Value, key: &str) -> &'a str { v[key].as_str().unwrap_or("") }
+
+fn artifact(provider: &str, raw: Value) -> Res<Artifact> {
+    let requirements = raw["dependencies"].as_array().into_iter().flatten().filter_map(|d| {
+        if provider == "modrinth" && d["dependency_type"] == "required" {
+            Some(Requirement { project: field(d, "project_id").into(), version: field(d, "version_id").into() })
+        } else if provider == "curseforge" && d["relationType"] == 3 {
+            Some(Requirement { project: d["modId"].to_string(), version: String::new() })
+        } else { None }
+    }).collect();
+    let (project, version, name, url, sha1, size) = if provider == "modrinth" {
+        let files = raw["files"].as_array().ok_or("Нет файлов")?;
+        let f = files.iter().find(|f| f["primary"] == true).or(files.first()).ok_or("Нет файлов")?;
+        (field(&raw, "project_id").into(), field(&raw, "id").into(), field(f, "filename").to_owned(), field(f, "url").into(), field(&f["hashes"], "sha1").into(), f["size"].as_u64())
+    } else {
+        (raw["modId"].to_string(), raw["id"].to_string(), field(&raw, "fileName").into(), cf_url(&raw), cf_sha1(&raw).as_str().unwrap_or("").into(), raw["fileLength"].as_u64())
+    };
+    if name != core::file_name(&name) || !name.to_ascii_lowercase().ends_with(".jar") || name.contains(['/', '\\', ':']) {
+        crate::bail!("Недопустимое имя файла: {name}");
+    }
+    Ok(Artifact { project, version, name, url, sha1, size, requirements, raw })
+}
+
+fn compatible(provider: &str, raw: &Value, mc: &str, loader: &str) -> bool {
+    let versions = if provider == "modrinth" { &raw["game_versions"] } else { &raw["gameVersions"] };
+    let has = |v: &Value, term: &str| v.as_array().is_some_and(|a| a.iter().any(|s| s.as_str().is_some_and(|s| s.eq_ignore_ascii_case(term))));
+    if !has(versions, mc) { return false; }
+    if provider == "modrinth" {
+        let loaders = mr_loaders(loader);
+        return loaders.is_empty() || loaders.iter().any(|l| has(&raw["loaders"], l));
+    }
+    // Старые файлы CurseForge могут не иметь тега загрузчика.
+    let known = ["fabric", "forge", "quilt", "neoforge"];
+    !known.iter().any(|l| has(versions, l)) || has(versions, loader)
+}
+
+async fn fetch_artifact(provider: &str, project: &str, version: &str, mc: &str, loader: &str) -> Res<Artifact> {
+    let project_path = urlencoding::encode(project);
+    let version = urlencoding::encode(version);
+    let raw = match provider {
+        "modrinth" if !version.is_empty() => http::get_json(&format!("{MR}/version/{version}")).await?,
+        "modrinth" if !project.is_empty() => mr_version(&project_path, mc, loader).await?,
+        "curseforge" if !project.is_empty() && !version.is_empty() => cf_get(&format!("/mods/{project_path}/files/{version}")).await?["data"].clone(),
+        "curseforge" if !project.is_empty() => cf_file(&project_path, mc, loader).await?,
+        _ => crate::bail!("Не указан проект или каталог не поддерживается"),
+    };
+    let file = artifact(provider, raw)?;
+    if (!project.is_empty() && file.project != project) || !compatible(provider, &file.raw, mc, loader) {
+        crate::bail!("Файл {} несовместим с Minecraft {mc} ({loader})", file.name);
+    }
+    Ok(file)
+}
+
+pub async fn resolve_update_with<F, Fut>(provider: &str, project: &str, version: &str, mut fetch: F) -> Res<Vec<Artifact>>
+where F: FnMut(String, String) -> Fut, Fut: std::future::Future<Output = Res<Value>> {
+    let mut pending = vec![Requirement { project: project.into(), version: version.into() }];
+    let mut resolved: Vec<Artifact> = vec![];
+    while let Some(req) = pending.pop() {
+        if let Some(old) = resolved.iter().find(|a| a.project == req.project || (!req.version.is_empty() && a.version == req.version)) {
+            if !req.version.is_empty() && old.version != req.version {
+                crate::bail!("Конфликт версий обязательной зависимости {}", req.project);
+            }
+            continue;
+        }
+        let raw = fetch(req.project.clone(), req.version.clone()).await
+            .map_err(|e| format!("{} {}: {e}", req.project, req.version))?;
+        let file = artifact(provider, raw)?;
+        if (!req.project.is_empty() && req.project != file.project) || (!req.version.is_empty() && req.version != file.version) {
+            crate::bail!("Каталог вернул другой файл для {} {}", req.project, req.version);
+        }
+        if let Some(old) = resolved.iter().find(|a| a.project == file.project) {
+            if old.version != file.version { crate::bail!("Конфликт версий обязательной зависимости {}", file.project); }
+            continue;
+        }
+        pending.extend(file.requirements.iter().rev().cloned());
+        resolved.push(file);
+    }
+    Ok(resolved)
+}
+
+#[derive(Clone)]
+pub struct InstalledMod {
+    pub filename: String,
+    pub provider: &'static str,
+    pub project: String,
+    pub version: String,
+    pub sha1: String,
+    raw: Value,
+}
+
+pub async fn installed_mods(dir: &Path) -> Res<Vec<InstalledMod>> {
+    let mut hashes = HashMap::new();
+    let mut fingerprints = HashMap::new();
+    for filename in core::ls(dir).into_iter().filter(|f| jar_file(f)) {
+        let Ok(bytes) = tokio::fs::read(dir.join(&filename)).await else { continue };
+        let sha1 = core::sha1_hex(&bytes);
+        hashes.insert(sha1.clone(), filename.clone());
+        if !cf_key().is_empty() { fingerprints.insert(murmur2_cf(&bytes), (filename, sha1)); }
+    }
+    let mut found = vec![];
+    if !hashes.is_empty() {
+        let r = http::post_json(&format!("{MR}/version_files"), &json!({ "hashes": hashes.keys().collect::<Vec<_>>(), "algorithm": "sha1" })).await?;
+        for (sha1, raw) in r.as_object().ok_or("Неверный ответ Modrinth")? {
+            let Some(filename) = hashes.get(sha1) else { continue };
+            found.push(InstalledMod { filename: filename.clone(), provider: "modrinth", project: field(raw, "project_id").into(),
+                version: field(raw, "id").into(), sha1: sha1.clone(), raw: raw.clone() });
+        }
+    }
+    if !fingerprints.is_empty() {
+        let r = cf_post("/fingerprints/432", &json!({ "fingerprints": fingerprints.keys().collect::<Vec<_>>() })).await?;
+        for m in r["data"]["exactMatches"].as_array().into_iter().flatten() {
+            let raw = &m["file"];
+            let Some((filename, sha1)) = raw["fileFingerprint"].as_u64().and_then(|fp| fingerprints.get(&(fp as u32))) else { continue };
+            found.push(InstalledMod { filename: filename.clone(), provider: "curseforge", project: m["id"].to_string(),
+                version: raw["id"].to_string(), sha1: sha1.clone(), raw: raw.clone() });
+        }
+    }
+    Ok(found)
+}
+
+pub async fn update_graph(
+    provider: &str, project: &str, version: &str, mc: &str, loader: &str,
+    installed: &[InstalledMod], selected: &HashMap<(String, String), String>,
+) -> Res<Vec<Artifact>> {
+    resolve_update_with(provider, project, version, |project, version| async move {
+        let version = if version.is_empty() {
+            selected.get(&(provider.to_owned(), project.clone())).cloned().unwrap_or_default()
+        } else { version };
+        if let Some(m) = installed.iter().find(|m| m.provider == provider
+            && (m.project == project || (project.is_empty() && m.version == version))
+            && !m.filename.to_ascii_lowercase().ends_with(".disabled")
+            && (version.is_empty() || version == m.version) && compatible(provider, &m.raw, mc, loader)) {
+            return Ok(m.raw.clone());
+        }
+        fetch_artifact(provider, &project, &version, mc, loader).await.map(|file| file.raw)
+    }).await
+}
+
+pub async fn download_artifact(
+    file: &Artifact, path: &Path, progress: impl FnMut(f64), verifying: impl FnOnce(),
+) -> Res<String> {
+    http::download(&file.url, path, progress).await?;
+    verifying();
+    let bytes = tokio::fs::read(path).await.ctx("Проверка jar")?;
+    let sha1 = core::sha1_hex(&bytes);
+    if !bytes.starts_with(b"PK") || zip::ZipArchive::new(std::io::Cursor::new(&bytes)).is_err()
+        || file.size.is_some_and(|n| n != 0 && n != bytes.len() as u64)
+        || (!file.sha1.is_empty() && !sha1.eq_ignore_ascii_case(&file.sha1)) {
+        crate::bail!("Файл {} повреждён или не совпадает с данными каталога", file.name);
+    }
+    Ok(sha1)
+}
+
+pub async fn pack_update(provider: &str, project: &str, version: &str, mc: &str, loader: &str) -> Res<Vec<(Artifact, Value)>> {
+    let graph = update_graph(provider, project, version, mc, loader, &[], &HashMap::new()).await?;
+    let mut entries = vec![];
+    for (i, file) in graph.iter().enumerate() {
+        let mut entry = if provider == "modrinth" {
+            let p = http::get_json(&format!("{MR}/project/{}", urlencoding::encode(&file.project))).await?;
+            mr_entry(&p, &file.raw, i != 0)?
+        } else {
+            let m = cf_get(&format!("/mods/{}", urlencoding::encode(&file.project))).await?;
+            cf_entry(&m["data"], &file.raw, i != 0)
+        };
+        entry["requires"] = json!(file.requirements.iter().filter_map(|r| {
+            let project = if r.project.is_empty() {
+                &graph.iter().find(|f| f.version == r.version)?.project
+            } else { &r.project };
+            Some(format!("{provider}:{project}"))
+        }).collect::<Vec<_>>());
+        entries.push((file.clone(), entry));
+    }
+    Ok(entries)
+}
+
+pub fn missing_dependencies(installed: &[InstalledMod], mc: &str, loader: &str) -> Vec<Value> {
+    let mut issues = vec![];
+    for m in installed.iter().filter(|m| !m.filename.to_ascii_lowercase().ends_with(".disabled")) {
+        let Ok(file) = artifact(m.provider, m.raw.clone()) else { continue };
+        for r in &file.requirements {
+            if installed.iter().any(|i| i.provider == m.provider
+                && (i.project == r.project || (r.project.is_empty() && i.version == r.version))
+                && (r.version.is_empty() || i.version == r.version)
+                && !i.filename.to_ascii_lowercase().ends_with(".disabled") && compatible(m.provider, &i.raw, mc, loader)) { continue; }
+            issues.push(json!({ "mod": m.filename, "requires": r.project, "versionId": r.version, "provider": m.provider,
+                "reason": "Отсутствует активная совместимая версия" }));
+        }
+    }
+    issues
 }
 
 // ---------- карточка проекта (превью) ----------
@@ -392,6 +596,8 @@ fn mr_entry(proj: &Value, v: &Value, dep: bool) -> Res<Value> {
         "name": proj["title"], "icon": proj["icon_url"], "desc": proj["description"],
         "page": format!("https://modrinth.com/{}/{}", proj["project_type"].as_str().unwrap_or("mod"), proj["slug"].as_str().unwrap_or("")),
         "client": side(&proj["client_side"]), "server": side(&proj["server_side"]), "dependency": dep,
+        "requires": v["dependencies"].as_array().into_iter().flatten().filter(|d| d["dependency_type"] == "required")
+            .filter_map(|d| d["project_id"].as_str()).map(|p| format!("modrinth:{p}")).collect::<Vec<_>>(),
         "file": { "name": f["filename"], "url": f["url"], "sha1": f["hashes"]["sha1"], "sha512": f["hashes"]["sha512"], "size": f["size"] },
     }))
 }
@@ -404,9 +610,11 @@ fn cf_entry(m: &Value, f: &Value, dep: bool) -> Value {
     let (c, s) = (gv.contains(&"Client"), gv.contains(&"Server"));
     let (client, server) = match (c, s) { (true, false) => ("required", "unsupported"), (false, true) => ("unsupported", "required"), _ => ("required", "required") };
     json!({
-        "source": "curseforge", "project": m["id"].to_string(), "versionId": f["id"].to_string(), "version": f["displayName"],
+        "source": "curseforge", "prerelease": f["releaseType"] != 1, "project": m["id"].to_string(), "versionId": f["id"].to_string(), "version": f["displayName"],
         "name": m["name"], "icon": m["logo"]["thumbnailUrl"], "desc": m["summary"], "page": m["links"]["websiteUrl"],
         "client": client, "server": server, "dependency": dep,
+        "requires": f["dependencies"].as_array().into_iter().flatten().filter(|d| d["relationType"] == 3)
+            .map(|d| format!("curseforge:{}", d["modId"])).collect::<Vec<_>>(),
         "file": { "name": f["fileName"], "url": cf_url(f), "sha1": cf_sha1(f), "sha512": null, "size": f["fileLength"] },
     })
 }

@@ -47,6 +47,7 @@ pub fn read_jar(path: &Path) -> Value {
     let mut m = Map::new();
     let mut put = |k: &str, v: Option<String>| { if let Some(v) = v.filter(|s| !s.trim().is_empty() && !s.contains("${")) { m.insert(k.into(), json!(v.trim())); } };
     if let Some(j) = text(&mut z, "fabric.mod.json").and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+        put("id", j["id"].as_str().map(String::from));
         put("name", j["name"].as_str().map(String::from));
         put("version", j["version"].as_str().map(String::from));
         put("desc", j["description"].as_str().map(String::from));
@@ -59,6 +60,7 @@ pub fn read_jar(path: &Path) -> Value {
         put("icon", icon.and_then(|i| icon_data(&mut z, &i)));
     } else if let Some(j) = text(&mut z, "quilt.mod.json").and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
         let q = &j["quilt_loader"];
+        put("id", q["id"].as_str().map(String::from));
         put("name", q["metadata"]["name"].as_str().map(String::from));
         put("version", q["version"].as_str().map(String::from));
         put("desc", q["metadata"]["description"].as_str().map(String::from));
@@ -67,11 +69,15 @@ pub fn read_jar(path: &Path) -> Value {
         // версия часто подставляется сборкой: ${file.jarVersion} → берём из MANIFEST
         let manifest = text(&mut z, "META-INF/MANIFEST.MF").unwrap_or_default();
         let impl_ver = Regex::new(r"(?m)^Implementation-Version:\s*(\S+)").unwrap().captures(&manifest).map(|c| c[1].to_string());
+        let first = t.lines().skip_while(|line| line.split('#').next().and_then(|header| header.trim().strip_prefix("[[")).and_then(|header| header.strip_suffix("]]")).map(str::trim) != Some("mods")).skip(1)
+            .take_while(|line| !line.trim_start().starts_with('[')).collect::<Vec<_>>().join("\n");
+        put("id", toml_val(&first, "modId"));
         put("name", toml_val(&t, "displayName"));
         put("version", toml_val(&t, "version").filter(|v| !v.contains("${")).or(impl_ver));
         put("desc", toml_val(&t, "description"));
         put("icon", toml_val(&t, "logoFile").and_then(|i| icon_data(&mut z, &i)));
     } else if let Some(t) = text(&mut z, "paper-plugin.yml").or_else(|| text(&mut z, "plugin.yml")) {
+        put("id", yml_val(&t, "name"));
         put("name", yml_val(&t, "name"));
         put("version", yml_val(&t, "version"));
         put("desc", yml_val(&t, "description"));

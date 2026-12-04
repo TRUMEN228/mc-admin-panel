@@ -205,20 +205,60 @@ pub async fn check(id: &str, mc: Option<&str>, loader: Option<&str>) -> Res<Valu
 }
 use futures_util::StreamExt;
 
-pub fn apply_updates(id: &str, entries: &Value) -> Res<usize> {
-    let mut p = load(id)?;
-    let mut n = 0;
-    for e in entries.as_array().cloned().unwrap_or_default() {
-        let e = with_key(e);
-        if let Some(m) = p.mods.iter_mut().find(|m| m["key"] == e["key"]) {
-            let (dep, c, s) = (m["dependency"].clone(), m["client"].clone(), m["server"].clone());
-            *m = e;
-            m["dependency"] = dep; m["client"] = c; m["server"] = s;
-            n += 1;
+pub async fn apply_updates(id: &str, entries: &Value) -> Res<usize> {
+    let before = load(id)?;
+    let entries = entries.as_array().ok_or("Неверный список обновлений")?;
+    let stage = DATA.join("tmp").join(format!("pack-update-{}", core::new_id()));
+    let result = async {
+        let mut replacements = std::collections::BTreeMap::<String, Value>::new();
+        let mut updated = 0;
+        for e in entries {
+            let k = key(e);
+            if !before.mods.iter().any(|m| m["key"] == k) { continue; }
+            let provider = core::arg(e, "source");
+            let project = core::arg(e, "project");
+            let version = core::arg(e, "versionId");
+            if version.is_empty() { mccore::bail!("Не указана версия обновления"); }
+            for (file, entry) in providers::pack_update(&provider, &project, &version, &before.mc, &before.loader).await? {
+                let k = key(&entry);
+                if let Some(old) = replacements.get(&k) {
+                    if old["versionId"] != entry["versionId"] { mccore::bail!("Конфликт версий {k}"); }
+                    continue;
+                }
+                let dest = stage.join(format!("{}.jar", replacements.len()));
+                providers::download_artifact(&file, &dest, |_| {}, || {}).await?;
+                replacements.insert(k, with_key(entry));
+            }
+            updated += 1;
         }
-    }
-    save(&mut p)?;
-    Ok(n)
+        let mut p = load(id)?;
+        if p.mc != before.mc || p.loader != before.loader || p.mods != before.mods {
+            mccore::bail!("Сборка изменилась во время загрузки. Повторите проверку");
+        }
+        let previous = p.mods.clone();
+        for (k, mut e) in replacements {
+            if let Some(m) = p.mods.iter_mut().find(|m| m["key"] == k) {
+                e["dependency"] = m["dependency"].clone();
+                *m = e;
+            } else { p.mods.push(e); }
+        }
+        let parents = |mods: &[Value], key: &Value| mods.iter().filter(|m| {
+            m["requires"].as_array().is_some_and(|r| r.contains(key))
+        }).map(|m| m["name"].clone()).collect::<Vec<_>>();
+        let current = p.mods.clone();
+        for m in p.mods.iter_mut().filter(|m| m["dependency"] == true) {
+            let was = parents(&previous, &m["key"]);
+            let required = parents(&current, &m["key"]);
+            if !was.is_empty() && required.is_empty() { m["orphanedFrom"] = json!(was); }
+            if !required.is_empty() {
+                if let Some(entry) = m.as_object_mut() { entry.remove("orphanedFrom"); }
+            }
+        }
+        save(&mut p)?;
+        Ok(updated)
+    }.await;
+    let _ = tokio::fs::remove_dir_all(&stage).await;
+    result
 }
 /// Смена версии сборки: моды переводятся на подходящие версии, недоступные помечаются.
 pub async fn change_version(id: &str, mc: &str, loader: &str, lv: &str) -> Res<Value> {

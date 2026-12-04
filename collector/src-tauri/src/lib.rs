@@ -42,12 +42,12 @@ pub async fn dispatch(cmd: &str, a: Value) -> Res<Value> {
         "packs.importShare" => packs::import_share(&a["data"]),
         "packs.compat" => packs::compat(&id).await,
         "packs.check" => packs::check(&id, None, None).await,
-        "packs.applyUpdates" => Ok(json!({ "updated": packs::apply_updates(&id, &a["entries"])? })),
+        "packs.applyUpdates" => Ok(json!({ "updated": packs::apply_updates(&id, &a["entries"]).await? })),
         "packs.changeVersion" => packs::change_version(&id, &s("mc"), &s("loader"), &s("loaderVersion")).await,
         "packs.export" => Ok(json!({ "job": packs::export(&id, &s("path"))? })),
         "packs.importMrpack" => packs::import_mrpack(&s("path")).await,
         "packs.detectFolder" => packs::detect_folder(&s("path")).await,
-        "packs.installClient" => Ok(json!({ "job": client::install(&id)? })),
+        "packs.installClient" => Ok(json!({ "job": client::install(&id, a["backup"].as_bool().unwrap_or(true))? })),
         _ => Err(format!("Неизвестная команда: {cmd}")),
     }
 }

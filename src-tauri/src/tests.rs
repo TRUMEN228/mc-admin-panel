@@ -317,3 +317,68 @@ fn real_pets() {
     }
     println!("регионов: {} · изменено файлов: {files} · замен: {total}", regions.len());
 }
+
+#[tokio::test]
+async fn update_resolves_new_required_dependency_and_reports_transport_failure() {
+    use serde_json::json;
+    let lookup = |project: String, version: String| {
+        let response = match (project.as_str(), version.as_str()) {
+            ("example", "mod-v2") => Ok(json!({
+                "project_id": "example", "id": "mod-v2",
+                "files": [{ "filename": "example.jar" }],
+                "dependencies": [
+                    { "dependency_type": "required", "version_id": "api-v2" },
+                    { "dependency_type": "optional", "project_id": "optional" }
+                ],
+            })),
+            ("", "api-v2") => Ok(json!({
+                "project_id": "fabric-api", "id": "api-v2",
+                "files": [{ "filename": "fabric-api.jar" }],
+                "dependencies": [{ "dependency_type": "required", "project_id": "example" }],
+            })),
+            _ => Err("Запрошена неожиданная зависимость".into()),
+        };
+        std::future::ready(response)
+    };
+    let files = providers::resolve_update_with("modrinth", "example", "mod-v2", lookup).await.unwrap();
+    let result: Vec<_> = files.iter().map(|f| (f.project.as_str(), f.version.as_str())).collect();
+    assert_eq!(result, [("example", "mod-v2"), ("fabric-api", "api-v2")]);
+
+    let error = providers::resolve_update_with("modrinth", "example", "mod-v2", |project, version| {
+        if version == "api-v2" {
+            std::future::ready(Err("Сеть: соединение прервано".into()))
+        } else {
+            lookup(project, version)
+        }
+    }).await.unwrap_err();
+    assert!(error.contains("api-v2") && error.contains("соединение прервано"));
+}
+
+#[test]
+fn files_write_requires_text() {
+    assert_eq!(files::write("test", "server.properties", None).unwrap_err(), "Укажите текст файла");
+    assert_eq!(files::write("test", "server.properties", Some("")).unwrap_err(), "Укажите непустой текст файла");
+}
+
+#[test]
+fn cancellable_job_keeps_published_rows() {
+    use crate::core::{self, Job, JobItem};
+    use serde_json::{json, Value};
+    let job = Job::new("Обновление");
+    assert!(Job::cancel(job.id).is_err());
+    job.enable_cancel();
+    job.set_items(json!({ "kind": "mods" }), (0..2).map(|i| JobItem {
+        key: i.to_string(), title: i.to_string(), detail: String::new(),
+        status: "wait", progress: 0, request: Value::Null, changed_files: vec![],
+    }).collect());
+    job.item(0, "done", "Обновлён", 100);
+    Job::cancel(job.id).unwrap();
+    assert!(job.is_cancelled());
+    assert!(!job.begin_commit());
+    job.cancelled("Обновление отменено, применено 1 из 2");
+    let report = core::jobs().into_iter().find(|j| j.id == job.id).unwrap();
+    assert_eq!(report.status, "cancelled");
+    assert_eq!(report.items[0].status, "done");
+    assert_eq!(report.items[1].status, "skipped");
+    assert!(Job::cancel(job.id).is_err());
+}

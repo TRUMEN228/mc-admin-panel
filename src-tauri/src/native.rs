@@ -235,7 +235,7 @@ pub fn quit(app: &AppHandle) {
             if let Some(t) = app2.tray_by_id("main") { let _ = t.set_tooltip(Some("MC Admin Panel — остановка серверов…")); }
             if let Some(w) = win() { let _ = w.set_title("MC Admin Panel — остановка серверов…"); }
             core::emit(serde_json::json!({ "type": "quitting" }));
-            servers::stop_all().await;
+            servers::shutdown().await;
             QUITTING.store(true, Ordering::Relaxed);
             app2.exit(0);
         });

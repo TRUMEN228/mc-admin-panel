@@ -145,7 +145,7 @@ function modsHtml(p) {
     return `<div class="list-item ${m.incompatible ? 'incompatible' : ''}" data-f="${esc((m.name + ' ' + (m.file?.name || '')).toLowerCase())}">
       ${m.icon ? `<img src="${esc(m.icon)}" alt="" loading="lazy">` : `<div class="ph">${ic('package')}</div>`}
       <div class="grow"><div class="row nowrap"><a class="t ellipsis" href="#" style="color:inherit" onclick='modInfo(${attr(m.key)});return false'>${esc(m.name)}</a>
-        ${m.dependency ? '<span class="badge">зависимость</span>' : ''}${m.incompatible ? '<span class="badge red">нет для этой версии</span>' : ''}</div>
+        ${m.dependency ? '<span class="badge">зависимость</span>' : ''}${m.orphanedFrom?.length ? '<span class="badge yellow" title="' + esc(m.orphanedFrom.join(', ')) + '">больше не требуется</span>' : ''}${m.incompatible ? '<span class="badge red">нет для этой версии</span>' : ''}</div>
         <div class="d">${[m.version && esc(m.version), m.file?.size && fmtBytes(m.file.size), `<span class="badge ${src[1]}" style="height:18px">${src[0]}</span>`].filter(Boolean).join(' · ')}</div></div>
       <span class="badge side-chip ${m.client === 'unsupported' ? 'off' : 'blue'}" title="Ставить на клиент" onclick='toggleSide(${attr(m.key)},"client")'>Клиент</span>
       <span class="badge side-chip ${m.server === 'unsupported' ? 'off' : 'green'}" title="Ставить на сервер" onclick='toggleSide(${attr(m.key)},"server")'>Сервер</span>
@@ -246,7 +246,7 @@ async function checkPack() {
   if (!up.length && !miss.length) return toast(`Все моды актуальны (${r.results.length})${r.manual.length ? `\nНе проверялись (файлы и ссылки): ${r.manual.length}` : ''}`);
   const sel = await modal({ title: 'Проверка сборки', icon: 'refresh', wide: true,
     body: `${up.length ? `<p>Доступны обновления:</p><div class="scroll" style="max-height:40vh;margin:0 -8px">${up.map((u, i) => `<label class="list-item" style="cursor:pointer"><input type="checkbox" data-u="${i}" checked style="width:16px;height:16px;accent-color:var(--accent)">
-        <div class="grow"><div class="t">${esc(u.name)}</div><div class="d">${esc(u.current || '')} → <b style="color:var(--accent-fg)">${esc(u.latest || '')}</b></div></div></label>`).join('')}</div>` : ''}
+        <div class="grow"><div class="t">${esc(u.name)}</div><div class="d">${esc(u.current || '')} → <b style="color:var(--accent-fg)">${esc(u.latest || '')}</b>${u.entry.prerelease ? ' · предварительный релиз' : ''}</div></div></label>`).join('')}</div>` : ''}
       ${miss.length ? `<p style="color:var(--red)">Нет версии для ${LOADERS[S.pack.loader]} ${esc(S.pack.mc)}: ${miss.map((m) => esc(m.name)).join(', ')}</p>` : ''}`,
     buttons: [{ label: 'Закрыть', value: null }, ...(up.length ? [{ label: 'Обновить выбранные', cls: 'primary', default: true, value: (ov) => $$('[data-u]', ov).filter((x) => x.checked).map((x) => up[+x.dataset.u].entry) }] : [])] });
   if (sel?.length) { const n = await api('packs.applyUpdates', { id: cur.id, entries: sel }); toast(`Обновлено: ${n.updated}`); refreshPack(); }
@@ -260,8 +260,14 @@ async function exportPack() {
 }
 async function installClient() {
   const p = S.pack;
-  if (!(await confirmDialog(`Моды сборки «${p.name}» будут скопированы в\n${S.settings.minecraftDir}\\mods\n\nВаша текущая папка mods сохранится как mods_backup_…`, { title: 'Установить в Minecraft?', ok: 'Установить' }))) return;
-  api('packs.installClient', { id: p.id });
+  const body = '<p>Моды сборки «' + esc(p.name) + '» будут установлены в папку mods. Последние три резервные копии хранятся рядом.</p>';
+  const choice = await modal({ title: 'Установить в Minecraft?', body,
+    buttons: [{ label: 'Отмена', value: null }, { label: 'Без резервной копии', value: 'discard' },
+      { label: 'Установить', value: 'backup', cls: 'primary', default: true }] });
+  if (!choice) return;
+  if (choice === 'discard' && !await confirmDialog('После успешной замены прежняя папка mods будет удалена.',
+    { title: 'Установить без резервной копии?', ok: 'Установить без копии', danger: true })) return;
+  api('packs.installClient', { id: p.id, backup: choice === 'backup' }).catch(() => {});
 }
 
 // ---------- каталог ----------
@@ -281,11 +287,20 @@ async function loadProviders() {
   el.innerHTML = list.map((p) => `<button data-p="${p.id}" class="${p.id === searchCtx.provider ? 'on' : ''}">${p.needsKey ? ic('key') : ''}${esc(p.name)}</button>`).join('');
   $$('button', el).forEach((b) => (b.onclick = () => { searchCtx.provider = b.dataset.p; try { localStorage.setItem('mcc-provider', b.dataset.p); } catch {} $$('button', el).forEach((x) => x.classList.toggle('on', x === b)); doSearch(); }));
 }
-const debSearch = debounce(() => doSearch(), 350);
+let searchRequest = 0;
+const searchLater = debounce(() => doSearch(), 350);
+function debSearch() { searchRequest++; $('#more-btn')?.remove(); searchLater(); }
 const inPack = (prov, id) => S.pack?.mods.some((m) => m.source === prov && String(m.project) === String(id));
 function markInPack() { $$('#res [data-pid]').forEach((b) => { if (inPack(searchCtx.provider, b.dataset.pid)) { b.disabled = true; b.innerHTML = ic('check') + 'В сборке'; b.classList.add('in-pack'); } }); }
 async function doSearch(more = false) {
-  const c = searchCtx, res = $('#res'); if (!res) return;
+  const c = searchCtx, res = $('#res'), input = $('#q'); if (!res || !input || !c) return;
+  if (more) {
+    const button = $('#more-btn button', res);
+    if (!button || button.disabled) return;
+    button.disabled = true;
+  }
+  const request = ++searchRequest, q = input.value;
+  const current = () => request === searchRequest && searchCtx === c && res.isConnected && input.value === q;
   if (!more) { c.offset = 0; res.innerHTML = `<div class="empty">${ic('loader', 'spin')}</div>`; }
   if (c.provider === 'curseforge' && !S.settings.curseforgeKey) {
     res.innerHTML = `<div class="empty" style="padding:28px 16px">${ic('key')}<h3>Нужен API-ключ CurseForge</h3>
@@ -295,8 +310,8 @@ async function doSearch(more = false) {
   }
   const prov = c.provider;
   try {
-    const r = await call('catalog.search', { provider: prov, q: $('#q').value, mc: c.mc, loader: c.loader, offset: c.offset });
-    if (prov !== c.provider) return;
+    const r = await call('catalog.search', { provider: prov, q, mc: c.mc, loader: c.loader, offset: c.offset });
+    if (!current()) return;
     const html = r.hits.map((m) => `<div class="list-item">${m.icon ? `<img src="${esc(m.icon)}" loading="lazy" alt="">` : `<div class="ph">${ic('package')}</div>`}
       <div class="grow"><div class="row nowrap"><a class="t ellipsis" href="#" style="color:inherit" onclick='showProject(${attr(prov)},${attr(String(m.id))},true);return false'>${esc(m.title)}</a>
         ${m.client === 'unsupported' ? '<span class="badge blue">сервер</span>' : m.server === 'unsupported' ? '<span class="badge yellow">клиент</span>' : ''}</div>
@@ -307,7 +322,11 @@ async function doSearch(more = false) {
     c.offset += r.hits.length;
     if (c.offset < r.total && r.hits.length) res.insertAdjacentHTML('beforeend', `<div id="more-btn" style="text-align:center;padding:10px"><button class="sm" onclick="doSearch(true)">Показать ещё</button></div>`);
     markInPack();
-  } catch (e) { if (prov === c.provider) res.innerHTML = `<div class="empty">${ic('alert')}<p>${esc(e.message)}</p></div>`; }
+  } catch (e) { if (current() && more) {
+    const button = $('#more-btn button', res);
+    if (button) button.disabled = false;
+    toast(e.message, 'error');
+  } else if (current()) res.innerHTML = `<div class="empty">${ic('alert')}<p>${esc(e.message)}</p></div>`; }
 }
 async function saveCfKey() {
   const k = $('#cf-key').value.trim(); if (!k) return;

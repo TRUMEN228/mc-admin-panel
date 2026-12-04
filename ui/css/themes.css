@@ -179,7 +179,8 @@ button.primary:hover:not(:disabled) { background: var(--grad); filter: brightnes
 @keyframes th-ping { 0% { transform: scale(.6); opacity: .9; } 100% { transform: scale(1.9); opacity: 0; } }
 
 /* полоски и графики */
-.bar > i { background: var(--grad); transform-origin: left; animation: th-grow .9s var(--ease) both; }
+.bar > i { background: var(--grad); transform-origin: left; }
+.page .bar > i { animation: th-grow .9s var(--ease) both; }
 @keyframes th-grow { from { transform: scaleX(0); } }
 .metric .spark path:last-child { stroke-dasharray: 1200; stroke-dashoffset: 1200; animation: th-draw 1.4s var(--ease) .2s forwards; }
 .no-anim .metric .spark path:last-child { animation: none; stroke-dashoffset: 0; }

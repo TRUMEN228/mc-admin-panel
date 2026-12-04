@@ -39,6 +39,72 @@ async function serve(page, dir, api) {
 }
 
 test.describe('Панель', () => {
+  test('карточка задачи сохраняет полоску, спиннер и строки модов', async ({ page }) => {
+    await serve(page, 'ui', PANEL);
+    await page.goto('http://app.test/#dash');
+    await expect(page.locator('.srv-card')).toHaveCount(2);
+    const result = await page.evaluate(() => {
+      const items = Array.from({ length: 20 }, (_, i) => ({
+        key: String(i), title: 'Мод ' + i, status: 'wait', detail: '1 → 2', progress: 0, request: {},
+      }));
+      const job = { id: 901, title: 'Обновление модов', status: 'running', progress: 60, items, log: [] };
+      showJob(job);
+      const fill = document.querySelector('.job .bar i');
+      const icon = document.querySelector('.job-icon svg');
+      const row = document.querySelector('[data-key="0"]');
+      items[0] = { ...items[0], status: 'download', progress: 90 };
+      showJob({ ...job, progress: 10 });
+      const stable = fill === document.querySelector('.job .bar i') &&
+        icon === document.querySelector('.job-icon svg') && row === document.querySelector('[data-key="0"]');
+      const before = fill.style.width;
+      showJob({ ...job, progress: 100 });
+      const running = fill.style.width;
+      items[0] = { ...items[0], status: 'error', detail: 'Сеть недоступна' };
+      showJob({ ...job, target: { kind: 'mods', id: 'a1' }, status: 'error' });
+      return { stable, before, running, rows: document.querySelectorAll('.job-item').length };
+    });
+    expect(result).toEqual({ stable: true, before: '60%', running: '99%', rows: 20 });
+    await page.getByRole('button', { name: /Сеть недоступна/ }).click();
+    await expect(page.getByRole('dialog')).toContainText('Сеть недоступна');
+    await expect(page.getByRole('button', { name: 'Повторить только этот мод' })).toBeVisible();
+  });
+
+  test('применение набора отправляет флаг копии, карточка отправляет отмену', async ({ page }) => {
+    const set = { id: 's1', name: 'Проверочный набор', mcVersion: '', loader: 'fabric', mods: [] };
+    await serve(page, 'ui', { ...PANEL, 'sets.list': [set], versions: [], 'sets.apply': { job: 902 }, 'jobs.cancel': {} });
+    await page.goto('http://app.test/#sets/s1');
+    await page.getByRole('button', { name: 'Применить к клиенту' }).click();
+    const apply = page.waitForRequest((req) => req.url().endsWith('/api/call/sets.apply'));
+    await page.getByRole('dialog').getByRole('button', { name: 'Применить', exact: true }).click();
+    expect((await apply).postDataJSON()).toEqual({ id: 's1', backup: true });
+    await page.evaluate(() => showJob({ id: 902, title: 'Применение набора', status: 'running', progress: 10, cancellable: true,
+      target: { kind: 'applySet' }, items: [{ key: '0', title: 'Мод', status: 'copy', detail: 'Копирование 1 из 1' }], log: [] }));
+    const cancel = page.waitForRequest((req) => req.url().endsWith('/api/call/jobs.cancel'));
+    await page.locator('.job').getByRole('button', { name: 'Отменить' }).click();
+    expect((await cancel).postDataJSON()).toEqual({ id: 902 });
+    await page.evaluate(() => showJob({ id: 902, title: 'Применение набора', status: 'cancelled', progress: 10,
+      target: { kind: 'applySet' }, items: [{ key: '0', title: 'Мод', status: 'skipped', detail: 'Задача отменена' }],
+      log: ['Действующая папка mods сохранена'] }));
+    await expect(page.locator('.job.cancelled')).toContainText('Действующая папка mods сохранена');
+    await expect(page.locator('.job').getByRole('button', { name: 'Отменить' })).toBeHidden();
+  });
+
+  test('обновление отправляет согласованное отключение конфликтующего JAR', async ({ page }) => {
+    await serve(page, 'ui', { ...PANEL, 'mods.list': { dir: 'C:/mods', list: [] }, 'updates.apply': { job: 903 },
+      'updates.check': { dir: 'C:/mods', checked: 2, unknown: ['manual.jar'], updates: [{
+        title: 'Проверочный мод', file: 'old.jar', newFile: 'updated.jar', current: '1.0', latest: '2.0',
+        conflicts: [{ file: 'manual.jar', replaces: 'updated.jar', sha1: 'test-hash' }],
+      }] } });
+    await page.goto('http://app.test/#server/a1/mods');
+    await page.getByRole('button', { name: 'Обновления' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toContainText('Конфликт: manual.jar ↔ updated.jar');
+    await expect(dialog.getByRole('button', { name: 'Открыть папку' })).toBeVisible();
+    const sent = page.waitForRequest((req) => req.url().endsWith('/api/call/updates.apply'));
+    await dialog.getByRole('button', { name: 'Обновить выбранные' }).click();
+    expect((await sent).postDataJSON().list[0].conflictActions).toEqual([{ file: 'manual.jar', sha1: 'test-hash', action: 'disable' }]);
+  });
+
   test('обзор: карточки серверов, лента событий, иконка', async ({ page }) => {
     const errs = errorsOf(page);
     await serve(page, 'ui', PANEL);

@@ -15,11 +15,12 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use tokio::sync::oneshot;
 
-static RUNNING: Lazy<Mutex<Option<(String, oneshot::Sender<()>)>>> = Lazy::new(|| Mutex::new(None));
+static RUNNING: Lazy<Mutex<Option<WebServer>>> = Lazy::new(|| Mutex::new(None));
 pub static STATE: Lazy<Mutex<Value>> = Lazy::new(|| Mutex::new(json!({ "running": false })));
 
-#[derive(Debug, Clone)]
+#[derive(Clone, PartialEq)]
 struct Cfg { host: String, port: u16, pw: String, web_ui: bool, mobile: bool }
+struct WebServer { config: Cfg, stop: oneshot::Sender<()> }
 
 fn config() -> Option<Cfg> {
     let web_ui = core::set_bool("webEnabled");
@@ -34,15 +35,20 @@ fn config() -> Option<Cfg> {
 /// Запускает, перезапускает или останавливает веб-сервер по текущим настройкам.
 pub fn apply() {
     let cfg = config();
-    let key = format!("{cfg:?}");
     let mut r = RUNNING.lock();
-    if r.as_ref().map(|x| x.0 == key).unwrap_or(cfg.is_none()) { return; }
-    if let Some((_, tx)) = r.take() { let _ = tx.send(()); }
+    if r.as_ref().map(|s| &s.config) == cfg.as_ref() { return; }
+    if let Some(server) = r.take() { let _ = server.stop.send(()); }
     *STATE.lock() = json!({ "running": false });
     let Some(cfg) = cfg else { return };
     let (host, port) = (cfg.host.clone(), cfg.port);
     let (tx, rx) = oneshot::channel();
-    *r = Some((key, tx));
+    let mut random = [0; 32];
+    if cfg.web_ui && cfg.pw.is_empty() && getrandom::getrandom(&mut random).is_err() {
+        *STATE.lock() = json!({ "running": false, "error": "Не удалось создать токен веб-доступа" });
+        return;
+    }
+    let browser_token = hex::encode(random);
+    *r = Some(WebServer { config: cfg.clone(), stop: tx });
     tauri::async_runtime::spawn(async move {
         let c2 = cfg.clone();
         let app = Router::new()
@@ -51,7 +57,7 @@ pub fn apply() {
             .route("/api/pair", post(pair))
             .route("/api/ping", any(|| async { Json(json!({ "app": "mc-admin-panel", "version": env!("CARGO_PKG_VERSION") })) }))
             .fallback(asset)
-            .layer(middleware::from_fn(move |req: Request, next: Next| { let c = c2.clone(); async move { auth(c, req, next).await } }));
+            .layer(middleware::from_fn(move |req: Request, next: Next| { let c = c2.clone(); let token = browser_token.clone(); async move { auth(c, &token, req, next).await } }));
         match tokio::net::TcpListener::bind((host.as_str(), port)).await {
             Ok(l) => {
                 *STATE.lock() = json!({ "running": true, "url": format!("http://{}:{port}", if host == "0.0.0.0" { "IP-компьютера" } else { "localhost" }) });
@@ -62,21 +68,74 @@ pub fn apply() {
     });
 }
 
-async fn auth(cfg: Cfg, req: Request, next: Next) -> Response {
-    let p = req.uri().path().to_string();
-    let local = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().is_loopback()).unwrap_or(false);
-    // веб-интерфейс отдаётся только при включённом веб-доступе
-    if !p.starts_with("/api/") { return if cfg.web_ui { next.run(req).await } else { StatusCode::NOT_FOUND.into_response() }; }
-    if p == "/api/pair" || p == "/api/ping" { return next.run(req).await; }
-    let hdr = req.headers().get("x-token").and_then(|v| v.to_str().ok()).map(String::from)
-        .or_else(|| req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(String::from));
-    let q = req.uri().query().unwrap_or("").split('&').find_map(|kv| kv.strip_prefix("token=")).map(|t| urlencoding::decode(t).map(|s| s.into_owned()).unwrap_or_default());
-    let token = hdr.or(q).unwrap_or_default();
-    let ok = (!cfg.pw.is_empty() && token == cfg.pw)
-        || (cfg.mobile && crate::mobile::check_token(&token))
-        // браузер на этом же компьютере без пароля — как раньше
-        || (cfg.pw.is_empty() && local && cfg.web_ui);
-    if ok { next.run(req).await } else { (StatusCode::UNAUTHORIZED, Json(json!({ "error": "auth" }))).into_response() }
+fn token_matches(a: &str, b: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let a = Sha256::digest(a.as_bytes());
+    let b = Sha256::digest(b.as_bytes());
+    let mut difference = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) { difference |= x ^ y; }
+    std::hint::black_box(difference) == 0
+}
+
+async fn auth(cfg: Cfg, browser_token: &str, req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_owned();
+    let local = req.extensions().get::<ConnectInfo<SocketAddr>>().is_some_and(|c| c.0.ip().is_loopback());
+    let headers = req.headers();
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let allowed_host = host.parse::<axum::http::uri::Authority>().is_ok_and(|authority| {
+        if authority.port_u16().unwrap_or(80) != cfg.port { return false; }
+        let name = authority.host();
+        name.eq_ignore_ascii_case("localhost")
+            || name.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| {
+                ip.is_loopback() || (cfg.host == "0.0.0.0" && if_addrs::get_if_addrs()
+                    .is_ok_and(|interfaces| interfaces.iter().any(|interface| interface.ip() == ip)))
+            })
+    });
+    let origin = headers.get(header::ORIGIN);
+    if !allowed_host || origin.is_some_and(|v| v.as_bytes() != format!("http://{host}").as_bytes()) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Недопустимый адрес веб-доступа" }))).into_response();
+    }
+    if !path.starts_with("/api/") {
+        if !cfg.web_ui { return StatusCode::NOT_FOUND.into_response(); }
+        let index = path == "/" || path == "/index.html";
+        let mut response = next.run(req).await;
+        if index && local && cfg.pw.is_empty() {
+            if let Ok(cookie) = format!("mcpanel_session={browser_token}; HttpOnly; SameSite=Strict; Path=/api").parse() {
+                response.headers_mut().insert(header::SET_COOKIE, cookie);
+            }
+            response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+        }
+        return response;
+    }
+    let events = path == "/api/events";
+    if path == "/api/pair" && !cfg.mobile {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if path != "/api/ping" && path != "/api/pair" {
+        let header_token = headers.get("x-token").and_then(|v| v.to_str().ok())
+            .or_else(|| headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer "))
+            .filter(|t| !t.is_empty());
+        let query = if events {
+            req.uri().query().unwrap_or("").split('&').find_map(|s| s.strip_prefix("token="))
+                .and_then(|s| urlencoding::decode(s).ok())
+        } else { None };
+        let token = header_token.or(query.as_deref()).unwrap_or_default();
+        let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).unwrap_or("")
+            .split(';').find_map(|v| v.trim().strip_prefix("mcpanel_session=")).unwrap_or("");
+        let browser = cfg.web_ui && origin.is_some() && (
+            (local && cfg.pw.is_empty() && token_matches(cookie, browser_token)) ||
+            (!cfg.pw.is_empty() && token_matches(token, &cfg.pw))
+        );
+        let mobile = cfg.mobile && crate::mobile::check_token(token);
+        if !browser && !mobile {
+            return (StatusCode::UNAUTHORIZED, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "error": "auth" }))).into_response();
+        }
+    }
+    let mut response = next.run(req).await;
+    response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn pair(body: Json<Value>) -> Response {
@@ -120,7 +179,7 @@ async fn asset(uri: Uri, _h: HeaderMap) -> Response {
     if p.is_empty() { p = "index.html".into(); }
     // в отладочной сборке отдаём UI прямо с диска — правки видны без пересборки
     #[cfg(debug_assertions)]
-    if !p.contains("..") {
+    if std::path::Path::new(&p).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
         let f = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui").join(&p);
         if let Ok(b) = std::fs::read(&f) {
             let mime = match f.extension().and_then(|e| e.to_str()) { Some("html") => "text/html", Some("css") => "text/css", Some("js") => "text/javascript", Some("svg") => "image/svg+xml", Some("png") => "image/png", _ => "application/octet-stream" };
